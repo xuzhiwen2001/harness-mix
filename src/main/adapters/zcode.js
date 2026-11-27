@@ -142,7 +142,8 @@ function providerConfigPaths() {
   const desktopDir = bundledCli() ? path.dirname(path.dirname(bundledCli())) : null;
   const builtin = process.env.HARNESS_MIX_ZCODE_BUILTIN_CONFIG
     || (desktopDir && path.join(desktopDir, 'config', 'provider', 'zcode-builtin.json'));
-  const personal = path.join(os.homedir(), '.zcode', 'v2', 'provider_config.json');
+  const personal = process.env.HARNESS_MIX_ZCODE_PERSONAL_CONFIG
+    || path.join(os.homedir(), '.zcode', 'v2', 'provider_config.json');
   return {
     builtin: builtin && fs.existsSync(builtin) ? builtin : null,
     personal: personal && fs.existsSync(personal) ? personal : null,
@@ -211,6 +212,27 @@ function accountProviders(builtinPath) {
   }
 }
 
+// Custom personal providers (api-key templates configured in the ZCode
+// desktop, e.g. bigmodel-api carrying another account's coding-plan key)
+// never appear in the builtin account declarations, so the catalog bootstrap
+// and the model probe must know how to select them too. Only provider and
+// model identifiers are read; access/apiKey values never are.
+function personalProviders(personalPath) {
+  try {
+    const rules = JSON.parse(fs.readFileSync(personalPath, 'utf8'))?.config?.providerConfigRules?.providerRules ?? [];
+    return rules
+      .filter(rule => typeof rule?.providerId === 'string' && rule.providerId && !/^account:/.test(rule.providerId))
+      .map(rule => ({
+        providerId: rule.providerId,
+        modelIds: [...new Set([...(rule.config?.modelOrder ?? []), ...(rule.config?.personalModelIds ?? [])])]
+          .filter(id => typeof id === 'string' && id),
+      }))
+      .filter(provider => provider.modelIds.length);
+  } catch {
+    return [];
+  }
+}
+
 // The registry applies an account push only when basedOnZCodeBuiltinRevision
 // equals the agent's builtin snapshot revision, which is
 // `zcode-builtin:${fileRevision}:${sha256(resolvedBuiltinPath)}` (Fy/TSo).
@@ -256,22 +278,32 @@ async function pushAccountConfig(session) {
 // {model:{available:[…]}}) after a model is actually selected, so bootstrap
 // the selection with the first builtin model of the first entitled account.
 // GLM models require a reasoningLevel; try the common levels until one is
-// accepted.
+// accepted. When no builtin account is credential-linked (e.g. an oauth login,
+// or models that live on a custom personal provider), fall through to the
+// personal providers' first models — a rejected candidate no longer aborts
+// the whole bootstrap.
 async function ensureModelCatalog(session) {
   const paths = providerConfigPaths();
-  if (!paths.builtin) return;
-  const accounts = accountProviders(paths.builtin);
-  const modelId = accounts[0]?.modelIds?.[0];
-  if (!accounts[0] || !modelId) return;
-  for (const level of ['high', 'low', 'max', 'medium']) {
-    try {
-      await session.proc.request('session/setModel', {
-        sessionId: session.state.sessionId,
-        model: { providerId: accounts[0].providerId, modelId, options: { reasoningLevel: level } },
-      });
-      return;
-    } catch (error) {
-      if (!/Reasoning level/.test(String(error.message))) return;
+  if (!paths.builtin && !paths.personal) return;
+  const selections = [];
+  for (const account of accountProviders(paths.builtin)) {
+    if (account.modelIds[0]) selections.push({ providerId: account.providerId, modelId: account.modelIds[0] });
+  }
+  for (const provider of paths.personal ? personalProviders(paths.personal) : []) {
+    selections.push({ providerId: provider.providerId, modelId: provider.modelIds[0] });
+  }
+  for (const selection of selections) {
+    for (const level of ['high', 'low', 'max', 'medium']) {
+      try {
+        await session.proc.request('session/setModel', {
+          sessionId: session.state.sessionId,
+          model: { providerId: selection.providerId, modelId: selection.modelId, options: { reasoningLevel: level } },
+        });
+        return;
+      } catch (error) {
+        if (/Reasoning level/.test(String(error.message))) continue;
+        break;
+      }
     }
   }
 }
@@ -282,11 +314,11 @@ async function ensureModelCatalog(session) {
 // The session's active model is restored afterwards.
 async function discoverModels(session) {
   const paths = providerConfigPaths();
-  if (!paths.builtin) return;
-  const accounts = accountProviders(paths.builtin);
+  if (!paths.builtin && !paths.personal) return;
+  const providers = [...accountProviders(paths.builtin), ...(paths.personal ? personalProviders(paths.personal) : [])];
   const known = new Set(session.state.models.map(model => model.id));
   const fallback = session.state.models[0] ?? null;
-  for (const account of accounts) {
+  for (const account of providers) {
     for (const modelId of account.modelIds) {
       if (known.has(modelId)) continue;
       const levels = [];
@@ -966,7 +998,7 @@ function create() {
         await discoverModels(session);
       }
       if (!session.state.models.length) {
-        session.diagnostic?.('ZCode 模型目录未物化：需要 ZCode 桌面版安装（内建供应商目录）、已登录的共享凭据（connectionKey）与可达 Z.AI 的网络。');
+        session.diagnostic?.('ZCode 模型目录未物化：需要 ZCode 桌面版安装（内建供应商目录）、已登录的共享凭据（coding plan 的 account-provider 凭据或自定义供应商 API key）与可达 Z.AI 的网络。');
       }
       const levels = [...new Set(session.state.models.flatMap(model => model.efforts ?? []))];
       return {
@@ -1021,7 +1053,7 @@ function create() {
   };
 }
 
-module.exports = { manifest, create, resolveLaunch, trimStreamReplayOverlap };
+module.exports = { manifest, create, resolveLaunch, trimStreamReplayOverlap, personalProviders };
 
 // ZCode scans, per scope: .zcode/skills then .agents/skills (deeper workspace levels win).
 // https://zcode.z.ai/en/docs/skill

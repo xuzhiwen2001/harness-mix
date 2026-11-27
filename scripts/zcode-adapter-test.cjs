@@ -183,12 +183,33 @@ const zcode = require('../src/main/adapters/zcode');
     BUILTIN: process.env.HARNESS_MIX_ZCODE_BUILTIN_CONFIG,
     EXEC: process.env.HARNESS_MIX_ZCODE_EXECUTABLE,
     CREDENTIALS: process.env.HARNESS_MIX_ZCODE_CREDENTIALS,
+    PERSONAL: process.env.HARNESS_MIX_ZCODE_PERSONAL_CONFIG,
     SECRET: process.env.ZCODE_CREDENTIAL_SECRET,
     DATA: process.env.ZCODE_DATA_BASE_DIR,
   };
   process.env.HARNESS_MIX_ZCODE_EXECUTABLE = __filename;
   process.env.HARNESS_MIX_ZCODE_BUILTIN_CONFIG = fixtureBuiltin;
   process.env.HARNESS_MIX_ZCODE_CREDENTIALS = path.join(fixtureBase, 'credentials.json');
+  // Isolate the personal provider config from the machine: the builtin-linked
+  // fixture must stay the only catalog source for the assertions below.
+  process.env.HARNESS_MIX_ZCODE_PERSONAL_CONFIG = path.join(fixtureBase, 'absent-personal.json');
+
+  // personalProviders(): custom api-key providers (never part of the builtin
+  // account declarations) feed the catalog bootstrap when no account is
+  // credential-linked. Identifiers only — access values are never parsed.
+  const fixturePersonal = path.join(fixtureBase, 'provider_config.json');
+  fs.writeFileSync(fixturePersonal, JSON.stringify({
+    schemaVersion: 1,
+    config: { providerConfigRules: { providerRules: [
+      { providerId: 'bigmodel-api', templateId: 'bigmodel-api', config: { access: { type: 'api-key', apiKey: 'secret-value' }, personalModelIds: ['glm-5.4'], modelOrder: ['glm-5.3', 'glm-5.3-flash', 'glm-5.4'] } },
+      { providerId: 'account:team-plan', config: { access: { type: 'zhipu-account' }, builtinModelIds: ['glm-x'] } },
+      { providerId: 'empty-provider', config: { personalModelIds: [], modelOrder: [] } },
+    ] }, modelConfigRules: { providerModelRules: [], manualProviderModelRules: [] } },
+  }));
+  assert.deepEqual(zcode.personalProviders(fixturePersonal), [
+    { providerId: 'bigmodel-api', modelIds: ['glm-5.3', 'glm-5.3-flash', 'glm-5.4'] },
+  ], 'personalProviders 解析自定义供应商并合并 modelOrder/personalModelIds，跳过 account:* 与空供应商');
+  assert.deepEqual(zcode.personalProviders(path.join(fixtureBase, 'missing.json')), [], '缺失的个人配置返回空数组');
   delete process.env.ZCODE_DATA_BASE_DIR;
   assert.deepEqual(zcode.resolveLaunch(), { command: process.execPath, args: [__filename, 'app-server', '--stdio'] });
   assert.equal(zcode.manifest.capabilities.permissionModes, true, 'manifest 必须声明 permissionModes 能力');

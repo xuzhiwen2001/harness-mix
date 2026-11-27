@@ -98,6 +98,22 @@ const BUILT_IN_TEAM_TEMPLATES = Object.freeze([
       { name: '交叉复核', role: '复核对方调研的事实与结论，补充遗漏角度与反例；汇总双方材料，输出带倾向性结论与理由的决策建议。', agent: '' },
     ],
   },
+  {
+    // 科研流水线：与仓库自带的其他内置模板不同，此编成预填了 Harness、
+    // 模型与推理强度（面向 Codex/ZCode/Antigravity 三引擎环境）。成员可
+    // 在 设置 → 协作 中改配；用户改动后按惯例降级为普通模板。
+    id: 'builtin-research-squad', name: '科研流水线',
+    description: '选题→实验计划→CPU/GPU实验→结果分析→成文的完整科研编成：PI 判断方向，Planner 拆解验收，双 Worker 并行执行（长 GPU 任务按后台进程+轮询约定），Reviewer 独立质疑，PaperWriter 成文。',
+    builtin: true,
+    members: [
+      { name: 'PI', role: '判断重要科学问题、竞争解释、方法取舍；给出继续/停止建议与最有价值的下一步', agent: 'codex', model: { id: 'gpt-6.2-astra', name: 'gpt-6.2-astra' }, thinking: 'xhigh' },
+      { name: 'Planner', role: '研究规划、关键实现、任务拆分、结果整合与验收', agent: 'codex', model: { id: 'gpt-6.2-sol', name: 'gpt-6.2-sol' }, thinking: 'high' },
+      { name: 'WorkerPro', role: '复杂环境修复、核心算法实现、实验系统重构与关键问题复现', agent: 'codex', model: { id: 'gpt-6.2-sol', name: 'gpt-6.2-sol' }, thinking: 'medium' },
+      { name: 'WorkerLite', role: '通用端到端执行：实验准备、GPU 运行、CPU 分析核验、排障与交付。启动 GPU 训练必须用后台进程（nohup/Start-Process），记下 PID 与日志路径后轮询日志/checkpoint 汇报进度（轮询间隔 < 10 分钟），训练完成的那次任务负责汇总结果', agent: 'zcode', model: { id: 'glm-5.3', name: 'glm-5.3' }, thinking: 'max' },
+      { name: 'Reviewer', role: '独立质疑研究设计、创新性、结果解释与论文主张', agent: 'codex', model: { id: 'gpt-6.2-astra', name: 'gpt-6.2-astra' }, thinking: 'medium' },
+      { name: 'PaperWriter', role: '论文结构、方法与实验表述、图表、附录及审稿回应', agent: 'antigravity', model: { id: 'gemini-4-neon', name: 'gemini-4-neon' }, thinking: 'high' },
+    ],
+  },
 ]);
 const BUILT_IN_TEMPLATE_IDS = new Set(BUILT_IN_TEAM_TEMPLATES.map(template => template.id));
 

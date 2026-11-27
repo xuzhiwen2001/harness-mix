@@ -36,11 +36,11 @@ async function main() {
   assert.equal(saved.members[0].agent, 'worker', '成员 Harness 名称会被解析为注册表 id');
   assert.equal(saved.members[0].role, '负责编写 TypeScript 实现，保持与现有代码风格一致', '自定义职责原样保留');
   const listed = await rt.collaboration.listTeamTemplates();
-  assert.equal(listed.length, 7, '用户模板 + 6 套内置模板');
+  assert.equal(listed.length, 8, '用户模板 + 7 套内置模板');
   const mine = listed.find(t => t.id === saved.id);
   assert.equal(mine.members[1].available, true, '列表标注成员 Harness 当前可用性');
   assert.ok(mine.id && mine.createdAt && mine.updatedAt);
-  assert.ok(listed.filter(t => t.builtin).length === 6, '全新数据目录自动补种 6 套内置模板');
+  assert.ok(listed.filter(t => t.builtin).length === 7, '全新数据目录自动补种 7 套内置模板');
 
   // 2) 校验：成员数、重名、职责必填
   await assert.rejects(rt.collaboration.saveTeamTemplate({ name: '空', members: [] }), /1-6 个成员/);
@@ -54,7 +54,7 @@ async function main() {
   assert.equal(updated.description, '', '更新未传描述时清空');
   await assert.rejects(rt.collaboration.deleteTeamTemplate('missing'), /未找到/);
   await rt.collaboration.deleteTeamTemplate(saved.id);
-  assert.equal((await rt.collaboration.listTeamTemplates()).length, 6, '删除用户模板后内置模板仍在');
+  assert.equal((await rt.collaboration.listTeamTemplates()).length, 7, '删除用户模板后内置模板仍在');
 
   // 4) 从现存 Agent Team 提取模板
   const parent = await rt.createThread({ harnessId: 'lead', cwd: root });
@@ -147,7 +147,7 @@ async function main() {
   await rt2.store.load();
   await rt2.collaboration.initialize();
   const restored = await rt2.collaboration.listTeamTemplates();
-  assert.equal(restored.length, 7, '用户模板与内置模板都在 Host 重启后恢复');
+  assert.equal(restored.length, 8, '用户模板与内置模板都在 Host 重启后恢复');
   const reissued = restored.find(t => t.name === '发布模板');
   assert.deepEqual(reissued.members.map(m => m.role), ['写代码', '看代码']);
   await rt.close();
@@ -162,11 +162,21 @@ async function main() {
   rt3.adapters.set('reviewer', reviewer); rt3.status.reviewer = { available: true };
   await rt3.collaboration.initialize();
   const builtins = await rt3.collaboration.listTeamTemplates();
-  assert.equal(builtins.length, 6, '全新数据目录补种 6 套内置模板');
+  assert.equal(builtins.length, 7, '全新数据目录补种 7 套内置模板');
   assert.ok(builtins.every(t => t.builtin === true), '内置模板带 builtin 标记');
   const bugReview = builtins.find(t => t.id === 'builtin-bug-review');
   assert.ok(bugReview, '缺陷评审组在内置清单中');
   assert.ok(bugReview.members.length >= 2 && bugReview.members.every(m => m.agent === '' && m.available === false), '内置成员 Harness 留空待指定');
+  const researchSquad = builtins.find(t => t.id === 'builtin-research-squad');
+  assert.ok(researchSquad, '科研流水线在内置清单中');
+  assert.deepEqual(researchSquad.members.map(m => `${m.name}:${m.agent}:${m.model.id}:${m.thinking}`), [
+    'PI:codex:gpt-6.2-astra:xhigh',
+    'Planner:codex:gpt-6.2-sol:high',
+    'WorkerPro:codex:gpt-6.2-sol:medium',
+    'WorkerLite:zcode:glm-5.3:max',
+    'Reviewer:codex:gpt-6.2-astra:medium',
+    'PaperWriter:antigravity:gemini-4-neon:high',
+  ], '科研流水线内置模板保留每成员的 Harness/模型/推理强度');
   const leadThread3 = await rt3.createThread({ harnessId: 'lead', cwd: root2 });
   await assert.rejects(async () => rt3.collaboration.expandTeamTemplateMention(`#[缺陷评审组](harness-mix://team-template/builtin-bug-review) 修一下`, leadThread3), /未指定 Harness/, '未指定 Harness 的内置模板不能展开');
   const customized = await rt3.collaboration.saveTeamTemplate({
@@ -184,14 +194,14 @@ async function main() {
   await rt4.store.load();
   await rt4.collaboration.initialize();
   const afterRestart = await rt4.collaboration.listTeamTemplates();
-  assert.equal(afterRestart.length, 5, '删除的内置不复活，其余保留');
+  assert.equal(afterRestart.length, 6, '删除的内置不复活，其余保留');
   assert.ok(!afterRestart.some(t => t.id === 'builtin-research'), '删除墓碑在重启后生效');
   const kept = afterRestart.find(t => t.id === 'builtin-bug-review');
   assert.ok(kept && kept.builtin === false && kept.description === '本队定制版', '用户改造过的模板不被内置覆盖');
   const restoreResult = await rt4.collaboration.restoreBuiltInTeamTemplates();
   assert.ok(restoreResult.restored >= 1, '恢复内置报告补回数量');
   assert.ok((await rt4.collaboration.listTeamTemplates()).some(t => t.id === 'builtin-research' && t.builtin === true), '恢复内置找回被删除的模板');
-  assert.equal((await rt4.collaboration.listTeamTemplates()).length, 6, '恢复后编成完整（改造版保持原样）');
+  assert.equal((await rt4.collaboration.listTeamTemplates()).length, 7, '恢复后编成完整（改造版保持原样）');
   await rt4.close();
 
   // 9) 项目作用域文件模板：.harness-mix/teams/*.md 随仓库走，项目 > 用户 > 内置
@@ -239,11 +249,11 @@ async function main() {
 
   // 无 cwd：仅存储模板（设置页语义）
   const storedOnly = await rt5.collaboration.listTeamTemplates();
-  assert.equal(storedOnly.length, 7, '不带 cwd 时不合并项目文件模板');
+  assert.equal(storedOnly.length, 8, '不带 cwd 时不合并项目文件模板');
   assert.ok(!storedOnly.some(t => t.source === 'project'));
   // 带 cwd：项目优先合并 + 坏文件跳过
   const merged = await rt5.collaboration.listTeamTemplates(projRoot);
-  assert.equal(merged.length, 7, '项目模板覆盖同名存储模板（1 项目 + 6 内置），坏文件被跳过');
+  assert.equal(merged.length, 8, '项目模板覆盖同名存储模板（1 项目 + 7 内置），坏文件被跳过');
   const projectEntry = merged.find(t => t.source === 'project');
   assert.ok(projectEntry, '项目模板带 source 标记');
   assert.equal(projectEntry.id, 'release-squad');

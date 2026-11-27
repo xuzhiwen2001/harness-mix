@@ -8,7 +8,7 @@ const wait = async fn => { for (let i = 0; i < 200; i++) { if (fn()) return; awa
 async function main() {
   const root = path.resolve('output/native-protocol', String(Date.now()));
   await fs.mkdir(root, { recursive: true });
-  const runtime = new HostRuntime({ dataDirectory: path.join(root, 'data') });
+  const runtime = new HostRuntime({ dataDirectory: path.join(root, 'data'), delegationTimeoutMs: 3_600_000, stuckTurnMs: 900_000 });
   await runtime.store.load();
   let emit;
   const emits = [];
@@ -95,6 +95,9 @@ async function main() {
     const schemas = require(schemaPath);
     const version = await bridge.request('harness-mix/runtime/version');
     assert.equal(version.version, require('../package.json').version, 'About page reads the installed package version');
+    const inspect = await bridge.request('harness-mix/runtime/inspect', {});
+    assert.deepEqual(inspect.limits, { delegationTimeoutMs: 3_600_000, stuckTurnMs: 900_000 },
+      'runtime/inspect surfaces the effective wall-clock limits for long collaboration setups');
     const accounts = await bridge.request('harnessmix/account/list');
     schemas.codexAccountListResultSchema.parse(accounts);
     assert.equal(accounts.accounts[0].email, 'native@example.com', 'Official account/read is projected into Account management');

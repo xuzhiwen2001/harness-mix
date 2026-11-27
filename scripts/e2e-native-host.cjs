@@ -18,6 +18,9 @@ async function main() {
     HARNESSMIX_HOST_NODE_PATH: process.execPath,
     HARNESSMIX_HOST_RUNTIME_PATH: paths.wrapper,
     HARNESSMIX_DEFAULT_AGENT: 'codex',
+    // Wall-clock overrides must survive shim → host → HostRuntime intact.
+    HARNESS_MIX_DELEGATION_TIMEOUT_MS: '14400000',
+    HARNESS_MIX_STUCK_TURN_MS: '1800000',
   });
   const events = [];
   const diagnostics = [];
@@ -42,8 +45,11 @@ async function main() {
     assert.equal(ownership.owner, 'harness-mix');
     assert.equal(ownership.core, 'src/main/protocol-core/protocol-core.js');
     assert.deepEqual(ownership.codex, { mode: 'official-direct', managedRoute: 'codex-harness' });
+    assert.deepEqual(ownership.limits, { delegationTimeoutMs: 14400000, stuckTurnMs: 1800000 },
+      'HARNESS_MIX_DELEGATION_TIMEOUT_MS / HARNESS_MIX_STUCK_TURN_MS reach the HostRuntime through the shim');
     report.checks.push('Harness Mix HostRuntime and ProtocolCore own external execution');
     report.checks.push('official Codex route is separate from the managed Codex worker');
+    report.checks.push('collaboration wall-clock limits honor HARNESS_MIX_*_MS overrides');
     const plugins = await request('harnessmix/harness/plugins/list', {});
     assert.ok(plugins.plugins.some(plugin => (plugin.id || plugin.manifest?.id) === 'pi'), 'Pi plugin registered');
     report.checks.push('external harness plugins registered');

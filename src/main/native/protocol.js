@@ -568,6 +568,12 @@ class NativeProtocol {
       runtime: 'src/main/host/runtime.js',
       core: 'src/main/protocol-core/protocol-core.js',
       threads: this.runtime.threads.length,
+      // Effective wall-clock limits (env-overridable) so long-collaboration
+      // setups can confirm HARNESS_MIX_DELEGATION_TIMEOUT_MS actually landed.
+      limits: {
+        delegationTimeoutMs: this.runtime.delegationTimeoutMs,
+        stuckTurnMs: this.runtime.stuckTurnMs,
+      },
       codex: {
         mode: 'official-direct',
         // `codex` remains owned by the stock app-server. Only the explicit

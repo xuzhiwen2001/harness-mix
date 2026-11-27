@@ -2,7 +2,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { dataDirectory, executableName } = require('./platform');
 const root = path.resolve(__dirname, '../../..');
-const settingKeys = ['HARNESS_MIX_DSH_ROOT', 'HARNESSMIX_PI_COMMAND', 'HARNESSMIX_CLAUDE_COMMAND', 'HARNESSMIX_DEEPSEEK_HARNESS_COMMAND', 'HARNESSMIX_ANTIGRAVITY_COMMAND', 'HARNESS_MIX_CODEBUDDY_EXECUTABLE', 'HARNESS_MIX_WORKBUDDY_EXECUTABLE', 'HARNESS_MIX_KIRO_EXECUTABLE', 'HARNESS_MIX_CURSOR_EXECUTABLE', 'HARNESS_MIX_QODER_EXECUTABLE', 'HARNESS_MIX_ZCODE_EXECUTABLE', 'HARNESS_MIX_TRAE_EXECUTABLE', 'HARNESSMIX_DISABLED_HARNESSES'];
+const settingKeys = ['HARNESS_MIX_DSH_ROOT', 'HARNESSMIX_PI_COMMAND', 'HARNESSMIX_CLAUDE_COMMAND', 'HARNESSMIX_DEEPSEEK_HARNESS_COMMAND', 'HARNESSMIX_ANTIGRAVITY_COMMAND', 'HARNESS_MIX_CODEBUDDY_EXECUTABLE', 'HARNESS_MIX_WORKBUDDY_EXECUTABLE', 'HARNESS_MIX_KIRO_EXECUTABLE', 'HARNESS_MIX_CURSOR_EXECUTABLE', 'HARNESS_MIX_QODER_EXECUTABLE', 'HARNESS_MIX_ZCODE_EXECUTABLE', 'HARNESS_MIX_TRAE_EXECUTABLE', 'HARNESSMIX_DISABLED_HARNESSES', 'HARNESS_MIX_DELEGATION_TIMEOUT_MS', 'HARNESS_MIX_STUCK_TURN_MS'];
 
 function nativePaths(platform = process.platform) {
   const build = path.join(root, 'output/native-build');
@@ -43,7 +43,8 @@ function nativeEnvironment(environment = process.env) {
 
 function saveNativeSettings(env) {
   fs.mkdirSync(env.HARNESSMIX_DATA_DIR, { recursive: true });
-  // Only executable locations are persisted; never copy the complete environment.
+  // Only executable locations and the numeric wall-clock knobs are persisted;
+  // never copy the complete environment.
   const settings = Object.fromEntries(settingKeys.filter(key => env[key] &&
     !(key === 'HARNESSMIX_DEEPSEEK_HARNESS_COMMAND' && env[key] === path.join(root, 'scripts', 'dsh-native.cmd')))
     .map(key => [key, env[key]]));

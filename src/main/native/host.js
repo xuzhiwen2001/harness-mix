@@ -36,7 +36,19 @@ async function runNativeHost() {
   const traffic = (kind, message) => {
     try { fs.appendFileSync(trafficLog, JSON.stringify({ ts: Date.now(), pid: process.pid, kind, message: redact(slim(message)) }) + '\n'); } catch {}
   };
-  const runtime = new HostRuntime({ dataDirectory: directory });
+  // Wall-clock knobs for long collaboration work (e.g. multi-hour GPU training
+  // polled inside one member turn): invalid values keep the defaults.
+  const envPositiveMs = name => {
+    const raw = Number(process.env[name]);
+    return Number.isFinite(raw) && raw > 0 ? raw : null;
+  };
+  const delegationTimeoutMs = envPositiveMs('HARNESS_MIX_DELEGATION_TIMEOUT_MS');
+  const stuckTurnMs = envPositiveMs('HARNESS_MIX_STUCK_TURN_MS');
+  const runtime = new HostRuntime({
+    dataDirectory: directory,
+    ...(delegationTimeoutMs ? { delegationTimeoutMs } : {}),
+    ...(stuckTurnMs ? { stuckTurnMs } : {}),
+  });
   // Heartbeat: lets the launcher tell a live instance from leftovers, and gives
   // crash recovery a timestamp to reason about.
   const startedAt = Date.now();

@@ -188,14 +188,31 @@ function measureHeaderTrailingReserve(header: HTMLElement): number {
   }
   // The clip only reserves the end slot. Chat actions are inside the full-width
   // title surface, so include their real boxes rather than covering them.
+  // Injected triggers (this settings trigger and the co-pinned GitTree entry)
+  // are excluded: their current left edges feed back into their own re-pinned
+  // offsets, ratcheting both entries sideways on every mutation refresh.
   for (const control of header.querySelectorAll<HTMLElement>('button, [role="button"], a')) {
-    if (control.closest(`[${SETTINGS_TRIGGER_ATTRIBUTE}]`)) continue;
+    if (control.closest(`[${SETTINGS_TRIGGER_ATTRIBUTE}], [data-harnessmix-gittree-trigger]`)) continue;
     const box = measuredBounds(control);
     if (!isVisiblyLaidOut(box) || box.left < bounds.left + bounds.width / 2 ||
         box.right > bounds.right + 1 || box.top >= bounds.bottom || box.bottom <= bounds.top) continue;
     reserve = Math.max(reserve, bounds.right - box.left);
   }
   return reserve;
+}
+
+/**
+ * Width-based stacking next to the co-pinned GitTree trigger: widths never
+ * feed back into the sibling's own pinned offset, so repeated re-pins are
+ * stable. Left-edge based stacking would ratchet both triggers sideways
+ * forever as each refresh re-measured the other's drifting position.
+ */
+function measurePinnedSiblingReserve(ownerDocument: Document): number {
+  const sibling = ownerDocument.querySelector<HTMLElement>('[data-harnessmix-gittree-trigger]');
+  if (!sibling) return 0;
+  const box = measuredBounds(sibling);
+  if (!isVisiblyLaidOut(box)) return 0;
+  return box.width + 8;
 }
 
 function makeFlexAndNonDrag(element: HTMLElement): void {
@@ -372,7 +389,7 @@ export function installRendererSettingsHeaderTrigger(options: {
       insertionPoint.parent.insertBefore(trigger.root, insertionPoint.before);
     }
     const position = insertionPoint.pinnedRight
-      ? { position: 'absolute', top: '50%', transform: 'translateY(-50%)', right: insertionPoint.pinnedRight }
+      ? { position: 'absolute', top: '50%', transform: 'translateY(-50%)', right: `${parseFloat(insertionPoint.pinnedRight) + measurePinnedSiblingReserve(ownerDocument)}px` }
       : { position: '', top: '', transform: '', right: '' };
     for (const [name, value] of Object.entries(position)) {
       const property = name as 'position' | 'top' | 'transform' | 'right';

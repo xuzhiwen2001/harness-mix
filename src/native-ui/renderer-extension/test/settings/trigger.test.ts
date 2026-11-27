@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
   type RendererSettingsBounds,
+  findRendererSettingsHeaderInsertionPoint,
   installRendererSettingsHeaderTrigger,
   mountRendererSettingsTrigger,
   selectRendererSettingsHeaderSlot,
@@ -420,6 +421,155 @@ describe("Renderer settings header trigger", () => {
       expect(control.root?.style.position).toBe("absolute");
       expect(control.root?.style.right).toBe("55px");
       expect(control.root?.style.top).toBe("50%");
+      control.dispose();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("anchors to the native reserve only and stacks beside GitTree by width, so re-pins never drift", () => {
+    class PinElement {
+      readonly attributes = new Map<string, string>();
+      readonly children: PinElement[] = [];
+      readonly listeners = new Map<string, (event: { stopPropagation(): void }) => void>();
+      readonly classList = { add: vi.fn() };
+      readonly style: Record<string, string | ((name: string, value: string) => void)> = {};
+      disabled = false;
+      isConnected = true;
+      parentElement: PinElement | null = null;
+      title = "";
+      type = "";
+
+      constructor(readonly left = 0, readonly width = 80) {
+        this.style.setProperty = (name: string, value: string) => {
+          this.style[name] = value;
+        };
+      }
+
+      get nextSibling(): PinElement | null {
+        if (!this.parentElement) return null;
+        const index = this.parentElement.children.indexOf(this);
+        return this.parentElement.children[index + 1] ?? null;
+      }
+      addEventListener(name: string, listener: (event: { stopPropagation(): void }) => void): void {
+        this.listeners.set(name, listener);
+      }
+      closest(selector: string): PinElement | null {
+        const names = selector.split(",").map((part) => part.trim().replace(/^\[|\]$/g, ""));
+        let element: PinElement | null = this;
+        while (element) {
+          if (names.some((name) => element.attributes.has(name))) return element;
+          element = element.parentElement;
+        }
+        return null;
+      }
+      append(...children: PinElement[]): void {
+        for (const child of children) this.insertBefore(child, null);
+      }
+      appendChild(child: PinElement): PinElement {
+        return this.insertBefore(child, null);
+      }
+      getBoundingClientRect(): DOMRect {
+        return {
+          left: this.left,
+          right: this.left + this.width,
+          top: 0,
+          bottom: 46,
+          width: this.width,
+          height: 46,
+        } as DOMRect;
+      }
+      insertBefore(child: PinElement, before: PinElement | null): PinElement {
+        child.remove();
+        child.parentElement = this;
+        child.isConnected = true;
+        const index = before ? this.children.indexOf(before) : -1;
+        if (index < 0) this.children.push(child);
+        else this.children.splice(index, 0, child);
+        return child;
+      }
+      getAttribute(name: string): string | null {
+        return this.attributes.has(name) ? (this.attributes.get(name) as string) : null;
+      }
+      hasAttribute(name: string): boolean {
+        return this.attributes.has(name);
+      }
+      querySelector(selector: string): PinElement | null {
+        if (selector !== '[data-testid="app-shell-header-context-menu-surface"]') return null;
+        return this.children.find((child) => child.attributes.has("data-testid")) ?? null;
+      }
+      querySelectorAll(selector: string): PinElement[] {
+        if (selector === ':scope > [data-test-id="header-shell-slot"]') {
+          return this.children.filter((child) => child.attributes.has("data-test-id"));
+        }
+        if (selector === 'button, [role="button"], a') {
+          return this.children.filter((child) => child.attributes.has("data-harnessmix-gittree-trigger"));
+        }
+        return [];
+      }
+      remove(): void {
+        if (this.parentElement) {
+          const index = this.parentElement.children.indexOf(this);
+          if (index >= 0) this.parentElement.children.splice(index, 1);
+        }
+        this.parentElement = null;
+        this.isConnected = false;
+      }
+      removeEventListener(name: string): void {
+        this.listeners.delete(name);
+      }
+      setAttribute(name: string, value: string): void {
+        this.attributes.set(name, value);
+      }
+      toggleAttribute(name: string, force: boolean): void {
+        if (force) this.attributes.set(name, "");
+        else this.attributes.delete(name);
+      }
+    }
+
+    // Wide titlebar (left 1000, right 1200) with a 47px native clip reserve.
+    const header = new PinElement(1000, 200);
+    const startSlot = new PinElement(1000, 0);
+    startSlot.setAttribute("data-test-id", "header-shell-slot");
+    startSlot.setAttribute("data-app-shell-header-slot", "start");
+    const surface = new PinElement(1000, 0);
+    surface.setAttribute("data-testid", "app-shell-header-context-menu-surface");
+    const clipOverlay = new PinElement(1000, 0);
+    clipOverlay.setAttribute("style", "clip-path: inset(0px 47px 0px 6px);");
+    const endSlot = new PinElement(1150, 40);
+    endSlot.setAttribute("data-test-id", "header-shell-slot");
+    endSlot.setAttribute("data-app-shell-header-slot", "end");
+    // A co-pinned GitTree trigger already sitting in the right half: its left
+    // edge must NOT enter the native reserve (that is the drift ratchet).
+    const gittree = new PinElement(1140, 50);
+    gittree.setAttribute("data-harnessmix-gittree-trigger", "");
+    header.append(startSlot, surface, clipOverlay, gittree, endSlot);
+    const document = {
+      createElement: () => new PinElement(),
+      createElementNS: () => new PinElement(),
+      querySelector: (selector: string) =>
+        selector === 'header[data-pip-obstacle="app-shell-header"]' ? header
+        : selector === "[data-harnessmix-gittree-trigger]" ? gittree
+        : null,
+      querySelectorAll: (selector: string) =>
+        selector === 'header[data-pip-obstacle="app-shell-header"]' ? [header] : [],
+    } as unknown as Document;
+    vi.stubGlobal("document", document);
+
+    try {
+      // Pure anchor: the GitTree box is ignored, so the base pin is 47 + 8.
+      const first = findRendererSettingsHeaderInsertionPoint(document);
+      const second = findRendererSettingsHeaderInsertionPoint(document);
+      expect(first?.pinnedRight).toBe("55px");
+      expect(second?.pinnedRight).toBe("55px");
+
+      const control = installRendererSettingsHeaderTrigger({
+        available: true,
+        onOpen: vi.fn(),
+        ownerDocument: document,
+      });
+      // The settings trigger stacks left of GitTree by its width (50 + 8 gap).
+      expect(control.root?.style.right).toBe("113px");
       control.dispose();
     } finally {
       vi.unstubAllGlobals();

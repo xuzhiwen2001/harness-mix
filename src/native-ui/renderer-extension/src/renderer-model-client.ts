@@ -329,9 +329,29 @@ export function createRendererModelClient(
   );
   const source = managers[0];
   if (managers.length !== 1 || !source) return null;
+  // Harness Mix control-plane calls prefer the sidecar control channel over
+  // the app's capnweb session: the two planes stay independent, and control
+  // calls keep working regardless of session state. The binding is installed
+  // by the port-MITM hook at document-start, before any extension code runs.
+  // Without it (tests, degraded injection) the candidate sendRequest is the
+  // fallback — safe now that no layer swallows session frames.
+  const sidecarSend = () => {
+    const sidecar = (
+      globalThis as unknown as {
+        __harnessmixSidecarRequestV1?: { send?: (method: string, params: unknown) => Promise<unknown> };
+      }
+    ).__harnessmixSidecarRequestV1;
+    return sidecar && typeof sidecar.send === "function" ? sidecar.send : null;
+  };
   const manager = {
     sendRequest: createRendererRequestSender(
-      (method, params) => source.sendRequest(method, params),
+      (method, params) => {
+        if (method.startsWith("harnessmix/")) {
+          const send = sidecarSend();
+          if (send) return send(method, params);
+        }
+        return source.sendRequest(method, params);
+      },
       { isTimeoutExempt: (method) => REQUEST_TIMEOUT_EXEMPT_METHODS.has(method) },
     ),
   };

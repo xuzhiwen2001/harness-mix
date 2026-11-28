@@ -11,7 +11,13 @@
  * main process, which pairs it with the real manager). This module intercepts
  * that handshake: it swaps the transferred port for its own relay pair, sits
  * between the UI and the main process, and
- *  - relays official frames verbatim (the official route must stay native),
+ *  - relays every frame verbatim in both directions (the official route must
+ *    stay native, and swallowing a client frame desyncs the capnweb tables:
+ *    the UI only sends its `pull` when it awaits the promise, while
+ *    intervening stream/pipe frames allocate and trailing-delete import ids —
+ *    a diverted claim then misses, the dangling pull throws "no such export
+ *    ID", the session aborts and the UI reload-loops. Proven live: pure
+ *    client-direction passthrough froze the loop instantly),
  *  - substitutes the selected Harness Mix carrier into a brand-new draft's
  *    `collaborationMode.settings.model` — a pure value rewrite inside the
  *    startConversation payload. The frame keeps its exact structure, so the
@@ -19,16 +25,16 @@
  *    push and desynced them under real traffic); main's request manager then
  *    natively sends thread/start over the stdio leg, where the shim routes
  *    the carrier to the Host and drives the whole acceptance chain itself.
- *  - diverts `harnessmix/*` control methods and thread-scoped calls on known
- *    external thread ids to the Host over the `__harnessmixSidecarSendV1`
- *    binding, resolving the client's pulled capnweb promise
- *    (`["resolve", id, value]`) with the Host response,
- *  - merges external threads into `thread/list` pages,
- *  - injects Host notifications by calling the UI's own subscription listener
- *    exports (`["push",["pipeline",-exportId,[],[{method,params}]]]`), using the
- *    subscription table recorded from the relayed `subscribe` calls,
- *  - routes UI `sendAppServerResponse` frames for Host server-requests back to
- *    the Host channel.
+ *  - records the UI's `subscribe` tables and live exports so Host
+ *    notifications can be injected by calling the UI's own subscription
+ *    listener exports (`["push",["pipeline",-exportId,[],[{method,params}]]]`).
+ *
+ * Everything else moved out of the frame path by design: `harnessmix/*`
+ * control calls ride the `__harnessmixSidecarRequestV1` sidecar channel
+ * (the extension model client routes them there directly), thread-scoped
+ * calls on external threads are answered natively by the Host's stdio leg
+ * (it IS the app-server under the shim bridge), and external threads are
+ * merged into `thread/list` pages by the Host itself.
  *
  * Frame envelope (capnweb over MessagePort, verified live on 26.1120):
  *   client→server: ["push",["pipeline",promiseId,[...path],[...args]]],
@@ -54,6 +60,8 @@ export interface RendererPortMitmStatus {
   state: "ready";
   reason: "port-mitm-bridge";
   sessions: number;
+  /** Legacy divert counter — always 0 since the swallow machinery was removed
+   * (frames relay verbatim; see the module header). Kept for status compat. */
   diverted: number;
   /** Set when the UI's boot session escaped pre-install; the caller should
    * reload the page so the self-activating hook owns the next handshake. */
@@ -65,8 +73,6 @@ interface RendererEvaluate {
 }
 
 const PARK_GRACE_MS = 2_500;
-const MERGE_WAIT_MS = 4_000;
-const HOST_REQUEST_TIMEOUT_MS = 60_000;
 
 export const PORT_MITM_HOOK_SOURCE = `(() => {
   if (window.__harnessmixPortMitmV1 != null) {
@@ -96,8 +102,7 @@ export const PORT_MITM_HOOK_SOURCE = `(() => {
   // setConversationPresented, registerOwner) over a direct channel the
   // preload established BEFORE this hook runs — those frames never cross the
   // intercepted sessions. Record the UI's message handlers per port (without
-  // altering them) so a diverted startConversation can synthesize the
-  // acceptance calls straight into the UI's dispatcher via MessageEvent.
+  // altering them); diagnostics for the direct-channel traffic.
   const uiHandlers = new Map();
   const uiServiceMethods = new Map();
   let dispatchPortsObserved = 0;
@@ -227,10 +232,7 @@ export const PORT_MITM_HOOK_SOURCE = `(() => {
   };
 
   // ---- Host channel (sidecar binding -> page) ----
-  const hostRequests = new Map();
   const controlRequests = new Map();
-  const mergeWaits = new Map();
-  let nextHostRequestOrdinal = 1;
   let nextControlOrdinal = 1;
 
   const requestHostAsync = (method, params, timeoutMs) =>
@@ -257,13 +259,6 @@ export const PORT_MITM_HOOK_SOURCE = `(() => {
       }
     });
 
-  const resolveClient = (session, promiseId, value) => {
-    try { session.appPort.postMessage(['resolve', promiseId, value]); mitm.counts.resolved += 1; } catch {}
-  };
-  const rejectClient = (session, promiseId, error) => {
-    const detail = isRecord(error) && typeof error.message === 'string' ? error : { message: String(error) };
-    try { session.appPort.postMessage(['reject', promiseId, detail]); } catch {}
-  };
   const sendToHost = (frame) => {
     if (typeof window.__harnessmixSidecarSendV1 !== 'function') {
       throw new Error('Harness Mix sidecar binding is unavailable');
@@ -273,75 +268,10 @@ export const PORT_MITM_HOOK_SOURCE = `(() => {
   const failAllHostRequests = (message) => {
     mitm.failures.push(String(message).slice(0, 300));
     if (mitm.failures.length > 20) mitm.failures.shift();
-    for (const [id, entry] of [...hostRequests]) {
-      clearTimeout(entry.timer);
-      hostRequests.delete(id);
-      if (entry.mergeKey != null) settleMerge(entry.mergeKey, null);
-      else if (entry.session != null) rejectClient(entry.session, entry.promiseId, message);
-    }
     for (const [id, control] of [...controlRequests]) {
       clearTimeout(control.timer);
       controlRequests.delete(id);
       control.reject(new Error(message));
-    }
-  };
-
-  const requestHost = (session, promiseId, method, params) => {
-    const id = 'harnessmix/port-mitm/' + (nextHostRequestOrdinal += 1);
-    const entry = {
-      session, promiseId, method,
-      timer: setTimeout(() => {
-        if (hostRequests.get(id) !== entry) return;
-        hostRequests.delete(id);
-        rejectClient(session, promiseId, { message: method + ' timed out without a Host response' });
-      }, ${HOST_REQUEST_TIMEOUT_MS}),
-    };
-    hostRequests.set(id, entry);
-    mitm.counts.diverted += 1;
-    sendToHost({ id, method, params: params ?? {} });
-  };
-
-  const settleMerge = (key, externalPage) => {
-    const wait = mergeWaits.get(key);
-    if (wait == null) return;
-    mergeWaits.delete(key);
-    clearTimeout(wait.timer);
-    const official = wait.official;
-    if (!isRecord(official) || !Array.isArray(official.data)) {
-      resolveClient(wait.session, wait.promiseId, official);
-      return;
-    }
-    const byId = new Map();
-    for (const thread of official.data) {
-      if (isRecord(thread) && typeof thread.id === 'string') byId.set(thread.id, thread);
-    }
-    if (Array.isArray(externalPage)) {
-      for (const thread of externalPage) {
-        if (isRecord(thread) && typeof thread.id === 'string') byId.set(thread.id, thread);
-      }
-    }
-    mitm.counts.merged += 1;
-    resolveClient(wait.session, wait.promiseId, { ...official, data: [...byId.values()] });
-  };
-
-  const deliverExternalPage = (key) => {
-    const wait = mergeWaits.get(key);
-    if (wait == null || wait.externalPending === true) return;
-    wait.externalPending = true;
-    const id = 'harnessmix/port-mitm/merge/' + (nextHostRequestOrdinal += 1);
-    const entry = {
-      mergeKey: key,
-      timer: setTimeout(() => {
-        if (hostRequests.get(id) === entry) hostRequests.delete(id);
-        settleMerge(key, null);
-      }, ${MERGE_WAIT_MS}),
-    };
-    hostRequests.set(id, entry);
-    try {
-      sendToHost({ id, method: 'harnessmix/thread/list', params: wait.params ?? { archived: false } });
-    } catch {
-      hostRequests.delete(id);
-      settleMerge(key, null);
     }
   };
 
@@ -393,34 +323,18 @@ export const PORT_MITM_HOOK_SOURCE = `(() => {
       return;
     }
     if (value.id === undefined) return;
-    const entry = hostRequests.get(value.id);
-    if (entry == null) {
-      // Extension control-plane request (model catalogs, harness diagnostics,
-      // collaboration settings, the usage relay) riding its own id space.
-      const control = controlRequests.get(value.id);
-      if (control == null) return;
-      clearTimeout(control.timer);
-      controlRequests.delete(value.id);
-      if ('error' in value) {
-        const detail = value.error;
-        control.reject(detail instanceof Error ? detail : new Error(String((isRecord(detail) && detail.message) || detail)));
-      } else {
-        control.resolve(value.result);
-      }
-      return;
+    // Extension control-plane request (model catalogs, harness diagnostics,
+    // collaboration settings, the usage relay) riding its own id space.
+    const control = controlRequests.get(value.id);
+    if (control == null) return;
+    clearTimeout(control.timer);
+    controlRequests.delete(value.id);
+    if ('error' in value) {
+      const detail = value.error;
+      control.reject(detail instanceof Error ? detail : new Error(String((isRecord(detail) && detail.message) || detail)));
+    } else {
+      control.resolve(value.result);
     }
-    hostRequests.delete(value.id);
-    clearTimeout(entry.timer);
-    if (entry.mergeKey != null) {
-      settleMerge(entry.mergeKey, 'error' in value ? null : value.result);
-      return;
-    }
-    if (entry.session == null) return;
-    if ('error' in value) { rejectClient(entry.session, entry.promiseId, value.error); return; }
-    if (entry.method === 'thread/start' || entry.method === 'thread/resume' || entry.method === 'thread/read') {
-      rememberExternalThread(isRecord(value.result) ? value.result.thread : null);
-    }
-    resolveClient(entry.session, entry.promiseId, value.result);
   };
   window.__harnessmixSidecarReceiveV1 = (frameText) => {
     let frame = null;
@@ -474,16 +388,8 @@ export const PORT_MITM_HOOK_SOURCE = `(() => {
   }
 
   // ---- routing rules ----
-  const threadIdFromParams = (params) => {
-    if (!isRecord(params)) return null;
-    const value = params.threadId ?? params.conversationId;
-    return typeof value === 'string' ? value : null;
-  };
-  const isThreadScoped = (method) =>
-    typeof method === 'string' && (method.startsWith('thread/') || method.startsWith('turn/') || method.startsWith('review/'));
-  const carriesRoute = (params) => isRecord(params) &&
-    ((typeof params.model === 'string' && params.model.startsWith('harnessmix/')) ||
-      typeof params.__harnessmixAccountId === 'string');
+  // No frame-routing rules remain: every frame relays verbatim in both
+  // directions. The only rewrites are the pure value substitutions below.
 
   const handleClientFrame = (session, frame, promiseId) => {
     if (!Array.isArray(frame) || frame.length < 1) return frame;
@@ -495,7 +401,6 @@ export const PORT_MITM_HOOK_SOURCE = `(() => {
         const args = expression[3];
         if (Array.isArray(path) && Array.isArray(args)) {
           const operation = path[path.length - 1];
-          const routeKey = session.hostId + ':' + promiseId;
           logOp(operation, args);
           if (operation === 'startConversation') {
             // 26.1120 composer facade: startConversation(options, handlers) is
@@ -546,109 +451,30 @@ export const PORT_MITM_HOOK_SOURCE = `(() => {
             }
           }
           if (operation === 'sendRequest' && typeof args[0] === 'string') {
-            const method = args[0];
-            const params = args[1];
-            if (method === 'thread/list') {
-              session.mergeCandidates.add(routeKey);
-              session.mergeParams.set(routeKey, isRecord(params) ? params : { archived: false });
-              mitm.counts.relayed += 1;
-              return frame;
-            }
-            if (method.startsWith('harnessmix/')) {
-              session.diverted.set(routeKey, { method, params });
-              mitm.counts.diverted += 1;
-              return null;
-            }
-            if (method === 'thread/start') {
-              // Route the draft like the 26.908 bridge's routeThreadStart: a
-              // selected carrier is sticky and rewrites every user-thread
-              // start until the next account selection clears it; internal
-              // background threads (title generation, extension hosts) stay
-              // on the official route.
-              const userThread = !isRecord(params) ||
-                params.threadSource === undefined || params.threadSource === 'user';
-              const routed = {
-                ...(isRecord(params) ? params : {}),
-                ...(mitm.selectedModel !== null ? { model: mitm.selectedModel } : {}),
-                ...(mitm.selectedCodexAccountId !== null && userThread
-                  ? { __harnessmixAccountId: mitm.selectedCodexAccountId }
-                  : {}),
-              };
-              if (carriesRoute(routed) || (mitm.selectedModel !== null && userThread)) {
-                session.diverted.set(routeKey, { method: 'thread/start', params: routed });
-                mitm.counts.diverted += 1;
-                return null;
-              }
-            }
-            if (isThreadScoped(method) && !carriesRoute(params) && method !== 'thread/start') {
-              const threadId = threadIdFromParams(params);
-              const divert = threadId != null
-                ? mitm.externalThreadIds.has(threadId)
-                : mitm.selectedModel !== null;
-              if (divert) {
-                session.diverted.set(routeKey, { method, params });
-                mitm.counts.diverted += 1;
-                return null;
-              }
-            }
+            // Nothing is diverted here — deliberately. Swallowing a session
+            // frame (returning null and claiming its pull ordinal) desyncs the
+            // capnweb import tables under real traffic and aborts the session.
+            // harnessmix/* control methods are routed to the sidecar channel
+            // by the extension model client itself; thread-scoped calls on
+            // external threads are answered natively by the Host's stdio leg
+            // (the Host IS the app-server under the shim bridge); external
+            // threads are merged into thread/list pages by the Host. The
+            // request below relays verbatim in every case.
           }
-          if (operation === 'prewarmThreadStart') {
-            // Prewarms carrying a Harness Mix route stay ephemeral (switching
-            // the selected Harness must not publish an empty sidebar thread);
-            // the Host promotes an ephemeral external thread on first input.
-            // Official prewarms keep Desktop's own flags untouched.
-            const params = args[0];
-            const userThread = !isRecord(params) ||
-              params.threadSource === undefined || params.threadSource === 'user';
-            const routed = {
-              ...(isRecord(params) ? params : {}),
-              ...(mitm.selectedModel !== null ? { model: mitm.selectedModel } : {}),
-              ...(mitm.selectedCodexAccountId !== null && userThread
-                ? { __harnessmixAccountId: mitm.selectedCodexAccountId }
-                : {}),
-            };
-            const routedParams = carriesRoute(routed) && !(isRecord(routed) && routed.ephemeral === true)
-              ? { ...routed, ephemeral: true }
-              : routed;
-            if (carriesRoute(routedParams)) {
-              session.diverted.set(routeKey, { method: 'thread/start', params: routedParams });
-              mitm.counts.diverted += 1;
-              return null;
-            }
-          }
-          if (operation === 'sendAppServerResponse' && isRecord(args[1]) &&
-              typeof args[1].id === 'string' &&
-              args[1].id.startsWith('harnessmix/remote-control-bridge/server-request/')) {
-            try {
-              sendToHost({ ...args[1], id: args[1].id.slice('harnessmix/remote-control-bridge/server-request/'.length) });
-            } catch {}
-            return null;
-          }
+          // (operation === 'prewarmThreadStart' needs no handling: 26.1120
+          // never prewarms from the renderer, and if a future build does, the
+          // frame relays verbatim and the Host's stdio leg handles the start
+          // natively. No swallowing.)
         }
       }
       mitm.counts.relayed += 1;
       return frame;
     }
     if (kind === 'pull' && typeof frame[1] === 'number') {
+      // Every pushed promise relays verbatim, so every pull names an id the
+      // main-side manager actually holds — no claims to check, nothing to
+      // swallow (the claim miss was the reload-loop root cause).
       logPull(frame[1]);
-      const routeKey = session.hostId + ':' + frame[1];
-      const diverted = session.diverted.get(routeKey);
-      if (diverted != null) {
-        session.diverted.delete(routeKey);
-        try { requestHost(session, frame[1], diverted.method, diverted.params); } catch (error) {
-          rejectClient(session, frame[1], error);
-        }
-        return null;
-      }
-      if (session.mergeCandidates.has(routeKey)) {
-        mergeWaits.set(routeKey, {
-          session, promiseId: frame[1], official: undefined, externalPending: false,
-          params: session.mergeParams.get(routeKey) ?? { archived: false },
-          timer: setTimeout(() => settleMerge(routeKey, null), ${MERGE_WAIT_MS}),
-        });
-        deliverExternalPage(routeKey);
-        return frame;
-      }
       return frame;
     }
     return frame;
@@ -677,17 +503,12 @@ export const PORT_MITM_HOOK_SOURCE = `(() => {
         if (session.subscriptions[i].exportId === frame[1]) session.subscriptions.splice(i, 1);
       }
     }
-    if (frame[0] === 'resolve' && typeof frame[1] === 'number') {
-      const routeKey = session.hostId + ':' + frame[1];
-      if (session.mergeCandidates.has(routeKey) && mergeWaits.has(routeKey)) {
-        const wait = mergeWaits.get(routeKey);
-        wait.official = frame[2];
-        deliverExternalPage(routeKey);
-        return null; // held; settleMerge emits the merged resolve
-      }
+    if (frame[0] === 'resolve' && typeof frame[1] === 'number' &&
+        isRecord(frame[2]) && isRecord(frame[2].thread)) {
       // Every thread object the MAIN side resolves belongs to the official
-      // route: external threads resolve through this bridge instead.
-      if (isRecord(frame[2]) && isRecord(frame[2].thread)) rememberOfficialThread(frame[2].thread);
+      // route: external threads resolve natively through the Host's stdio
+      // leg (the Host IS the app-server under the shim bridge).
+      rememberOfficialThread(frame[2].thread);
       return frame;
     }
     return frame;
@@ -701,9 +522,6 @@ export const PORT_MITM_HOOK_SOURCE = `(() => {
       relay: relay.port1,
       pushCount: 0,
       subscriptions: [],
-      diverted: new Map(),
-      mergeCandidates: new Set(),
-      mergeParams: new Map(),
       // Renderer service objects learned from relayed main->renderer calls
       // (methodName -> negative export id), diagnostics only.
       serviceMethods: new Map(),
@@ -743,9 +561,8 @@ export const PORT_MITM_HOOK_SOURCE = `(() => {
   // ---- window-level service frame learning + delivery ----
   // Main reaches long-lived renderer services over the ipc-delivered window
   // port: the preload decodes those frames and re-dispatches them as
-  // window MessageEvents (source=window, origin=location.origin). The same
-  // dispatch is the delivery path for the acceptance calls a diverted
-  // startConversation must reproduce.
+  // window MessageEvents (source=window, origin=location.origin). Learning
+  // keeps the diagnostics (app-host relay + thread ids) current.
   const appHostLearned = {};
   const appHostLearnedIds = { clientThreadId: null, threadId: null };
   let windowSpyInstalled = false;

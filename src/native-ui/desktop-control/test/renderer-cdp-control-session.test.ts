@@ -4,6 +4,7 @@ import {
   createRendererCdpControlSession,
   selectPrimaryRendererTarget,
 } from "../src/renderer-cdp-control-session.js";
+import { PORT_MITM_HOOK_SOURCE } from "../src/renderer-port-mitm.js";
 import type { CdpTarget } from "../src/cdp-client.js";
 
 function target(id: string, url = "app://-/index.html"): CdpTarget {
@@ -86,6 +87,10 @@ describe("Renderer CDP Control Session", () => {
       { method: "Runtime.enable" },
       { method: "Page.enable" },
       { method: "Page.addScriptToEvaluateOnNewDocument", params: { source } },
+      {
+        method: "Page.addScriptToEvaluateOnNewDocument",
+        params: { source: PORT_MITM_HOOK_SOURCE },
+      },
       {
         method: "Runtime.evaluate",
         params: { expression: source, awaitPromise: true },

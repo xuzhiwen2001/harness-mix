@@ -9,15 +9,21 @@ import {
   installDraftPrewarmPolicyBridge,
   installDraftPrewarmPolicyInRenderer,
 } from "./renderer-draft-prewarm-runtime.js";
+import type { RendererPortMitmStatus } from "./renderer-port-mitm.js";
 
 interface InspectorEvaluator {
   evaluate<T>(expression: string): Promise<T>;
 }
 
-export interface RendererDraftPrewarmPolicyStatus {
+export interface RendererOwnedRequestBridgeStatus {
   state: "ready";
   reason: "owned-request-bridge";
 }
+
+export type RendererDraftPrewarmPolicyStatus =
+  | RendererOwnedRequestBridgeStatus
+  | RendererPortMitmStatus
+  | RendererSyntheticTransportStatus;
 
 /**
  * 26.1027 moved the request manager out of the renderer's React tree
@@ -64,12 +70,15 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 // Desktop 26.908 stores a connection snapshot in React instead of the manager
-// itself. Only unwrap a ready snapshot for the same native Host.
+// itself. Only unwrap a ready snapshot for the same native Host. Objects with
+// no own properties at all are capnweb RPC stubs (26.1120+): their generic
+// proxy reports every method probe as a function, so they must never pass.
 export function rendererRequestManagerFromHook(value: unknown): Record<string, any> | null {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
   const hook = value as Record<string, any>;
   const manager = "manager" in hook ? hook.manager : hook;
   if (typeof manager !== "object" || manager === null) return null;
+  if (Object.getOwnPropertyNames(manager).length === 0) return null;
   if (manager !== hook && (hook.status !== "ready" || typeof hook.hostId !== "string" ||
     manager.getHostId?.() !== hook.hostId)) return null;
   if (typeof manager.requestClient?.prewarmThreadStart !== "function" ||
@@ -182,7 +191,20 @@ const REQUEST_MANAGER_POLL_INTERVAL_MS = 25;
 
 function directRendererInstaller(): string {
   return `(async () => {
-    const selected = ${FIND_REQUEST_MANAGER_EXPRESSION};
+    const find = ${FIND_REQUEST_MANAGER_EXPRESSION};
+    let selected = find;
+    if (selected.candidateCount === 0) {
+      // Composer rebuilds can transiently hide the manager (26.908 running
+      // turns); manager-less builds (26.1027+) never report one at all. A
+      // second scan after a short settle distinguishes the two so manager-less
+      // builds fail fast into the port-MITM fallback instead of burning the
+      // ambiguous poll window.
+      await new Promise((resolve) => { setTimeout(resolve, 250); });
+      selected = ${FIND_REQUEST_MANAGER_EXPRESSION};
+      if (selected.candidateCount === 0) {
+        throw new Error('Renderer request manager is unavailable on this Desktop build');
+      }
+    }
     if (
       selected.candidateCount !== 1 ||
       typeof selected.hostId !== 'string' ||
@@ -271,6 +293,7 @@ export function isManagerUnavailableError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
   return (
     message.includes("Renderer request manager is ambiguous") ||
+    message.includes("Renderer request manager is unavailable on this Desktop build") ||
     message.includes("Renderer prewarmed Thread manager is unavailable") ||
     message.includes("Owned Renderer is unavailable")
   );

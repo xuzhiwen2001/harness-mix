@@ -18,6 +18,10 @@ import {
   isManagerUnavailableError,
   type RendererDraftPrewarmPolicyStatus,
 } from "./renderer-draft-prewarm-policy.js";
+import {
+  PORT_MITM_HOOK_SOURCE,
+  installRendererPortMitmBridge,
+} from "./renderer-port-mitm.js";
 import type { LocalSidecar } from "./local-sidecar.js";
 
 export interface ProductionRendererStatus {
@@ -185,9 +189,11 @@ async function waitForPrimaryTarget(
  * 26.1027: the same evaluate settles in well under 60s once granted room. */
 const RENDERER_SOURCE_EVALUATE_TIMEOUT_MS = 60_000;
 
-/** Policy with a 26.1027+ fallback: when no request manager exists to wrap,
- * expose the manager-free synthetic sidecar transport instead of failing the
- * whole renderer install (which took down every injected surface with it). */
+/** Policy ladder: the 26.908 owned-request-bridge wraps the renderer's own
+ * request manager; 26.1027+ builds have no manager to wrap, so the port MITM
+ * bridge intercepts the UI's app-server-manager MessageChannel sessions
+ * instead; the manager-free synthetic sidecar transport is the final UI-only
+ * fallback that keeps every injected surface alive without turn routing. */
 async function installDraftPrewarmPolicyWithFallback(
   renderer: RendererConnection,
   operations: CdpOperations,
@@ -196,7 +202,20 @@ async function installDraftPrewarmPolicyWithFallback(
     return await operations.installDraftPrewarmPolicy(renderer);
   } catch (error) {
     if (!isManagerUnavailableError(error)) throw error;
-    return await installSyntheticSidecarTransport(renderer);
+    try {
+      const portMitm = await installRendererPortMitmBridge(renderer);
+      if (portMitm.reloadNeeded === true) {
+        // The UI's boot session escaped before the hook existed and sessions
+        // live for the whole page; one reload lets the self-activating hook
+        // own the handshake from the fresh document's first frame.
+        await renderer.command("Page.reload", {});
+      }
+      return portMitm;
+    } catch (mitmError) {
+      const message = mitmError instanceof Error ? mitmError.message : String(mitmError);
+      console.error(`[harnessmix] port MITM bridge install failed: ${message}`);
+      return await installSyntheticSidecarTransport(renderer);
+    }
   }
 }
 
@@ -307,6 +326,10 @@ async function installTarget(
       });
     }
     await renderer.command("Page.addScriptToEvaluateOnNewDocument", { source: rendererSource });
+    // Register the port MITM hook for future documents too; while inactive it
+    // only parks handshakes for a grace window, so manager-ful builds are
+    // unaffected and the fallback ladder controls activation explicitly.
+    await renderer.command("Page.addScriptToEvaluateOnNewDocument", { source: PORT_MITM_HOOK_SOURCE });
     await evaluateSource(renderer, rendererSource);
     const draftPrewarmPolicy = await installDraftPrewarmPolicyWithFallback(renderer, operations);
     const binding = await waitForBinding(renderer, enabledAgents, timeoutMs, pollIntervalMs);

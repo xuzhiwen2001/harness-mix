@@ -177,7 +177,7 @@ async function launch(args = []) {
     if (name !== 'shim' && !fs.existsSync(file)) throw new Error(`Missing ${file}; run npm run build:native`);
   }
   if (flags.has('--check')) {
-    console.log(`platform=${process.platform}\narchitecture=${process.arch}\ndesktop_version=${installation.version}\ndesktop_compatibility=${compatibility.state}\ndesktop_evidence=${compatibility.evidence?.level || 'none'}\nexecutable_codex_cli=${installation.stock}\ncodex_mode=official-direct\ncodex_managed_route=codex-harness\nlauncher=${paths.cli}\nsidecar=${paths.wrapper}\nruntime=${paths.runtime}\nrenderer=${paths.renderer}\ncore=src/main/protocol-core`);
+    console.log(`platform=${process.platform}\narchitecture=${process.arch}\ndesktop_version=${installation.version}\ndesktop_compatibility=${compatibility.state}\ndesktop_evidence=${compatibility.evidence?.level || 'none'}\nexecutable_codex_cli=${installation.stock}\ncodex_mode=shim-bridge\ncodex_managed_route=codex-harness\nlauncher=${paths.cli}\nsidecar=${paths.wrapper}\nruntime=${paths.runtime}\nrenderer=${paths.renderer}\ncore=src/main/protocol-core`);
     return;
   }
   const skipUpdate = flags.has('--no-update') || process.env.HARNESS_MIX_AUTO_UPDATE === '0';
@@ -200,7 +200,7 @@ async function launch(args = []) {
   const env = nativeEnvironment();
   // Retire the previous runtime first: it still holds the data directory open
   // and would otherwise write over live sessions and accounts.
-  console.log('[Harness Mix] Restarting Codex Desktop: official Codex direct + Harness Mix sidecar routes.');
+  console.log('[Harness Mix] Restarting Codex Desktop: shim app-server bridge (stock passthrough + Harness Mix routes).');
   stopDesktopProcesses(installation);
   await new Promise(resolve => setTimeout(resolve, 1000));
   sweepLeftovers(root, dataDir);
@@ -208,7 +208,18 @@ async function launch(args = []) {
   const port = await freePort();
   const attachmentPort = await freePort();
   const nonce = crypto.randomBytes(16).toString('hex');
-  const overrides = { CODEX_CLI_PATH: installation.stock };
+  // Plan A (26.1120 route restore): the shim is Desktop's CLI endpoint again.
+  // Plain `app-server` invocations start the Host (which spawns this same
+  // stock codex.exe as its official passthrough child — official bytes stay
+  // verbatim), every other CLI form falls through to the stock binary. The
+  // shim resolves both files next to itself; the env vars cover fresh caches.
+  fs.writeFileSync(path.join(path.dirname(paths.shim), 'node-path.txt'), process.execPath);
+  fs.writeFileSync(path.join(path.dirname(paths.shim), 'stock-path.txt'), installation.stock);
+  const overrides = {
+    CODEX_CLI_PATH: paths.shim,
+    HARNESSMIX_STOCK_CODEX_PATH: installation.stock,
+    HARNESS_MIX_NODE_PATH: process.execPath,
+  };
   const block = Buffer.from(Object.entries(overrides).map(([k, v]) => `${k}=${v}`).join('\0') + '\0\0', 'utf16le').toString('base64');
   let desktop;
   let pid;

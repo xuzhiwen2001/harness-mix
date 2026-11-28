@@ -12,10 +12,17 @@
  * that handshake: it swaps the transferred port for its own relay pair, sits
  * between the UI and the main process, and
  *  - relays official frames verbatim (the official route must stay native),
- *  - diverts harness-routed frames (model `harnessmix/*`, `__harnessmixAccountId`
- *    markers, known external thread ids, `harnessmix/*` control methods) to the
- *    Host over the `__harnessmixSidecarSendV1` binding, resolving the client's
- *    pulled capnweb promise (`["resolve", id, value]`) with the Host response,
+ *  - substitutes the selected Harness Mix carrier into a brand-new draft's
+ *    `collaborationMode.settings.model` — a pure value rewrite inside the
+ *    startConversation payload. The frame keeps its exact structure, so the
+ *    capnweb tables on both sides stay aligned (the 0e7a4e5 divert stole the
+ *    push and desynced them under real traffic); main's request manager then
+ *    natively sends thread/start over the stdio leg, where the shim routes
+ *    the carrier to the Host and drives the whole acceptance chain itself.
+ *  - diverts `harnessmix/*` control methods and thread-scoped calls on known
+ *    external thread ids to the Host over the `__harnessmixSidecarSendV1`
+ *    binding, resolving the client's pulled capnweb promise
+ *    (`["resolve", id, value]`) with the Host response,
  *  - merges external threads into `thread/list` pages,
  *  - injects Host notifications by calling the UI's own subscription listener
  *    exports (`["push",["pipeline",-exportId,[],[{method,params}]]]`), using the
@@ -72,14 +79,12 @@ export const PORT_MITM_HOOK_SOURCE = `(() => {
     officialThreadIds: new Set(),
     selectedModel: null,
     selectedCodexAccountId: null,
-    counts: { diverted: 0, relayed: 0, resolved: 0, injected: 0, merged: 0, parked: 0, released: 0, conversations: 0, serverFrames: 0, svcFrames: 0, pulls: 0 },
+    counts: { diverted: 0, substituted: 0, relayed: 0, resolved: 0, injected: 0, merged: 0, parked: 0, released: 0, conversations: 0, serverFrames: 0, svcFrames: 0, pulls: 0 },
     failures: [],
     serverRequests: [],
-    // Diagnostics: bounded operation log + per-operation counters, plus the
-    // client-new-thread drafts diverted into the Host (26.1120 facade).
+    // Diagnostics: bounded operation log + per-operation counters.
     opLog: [],
     opCounts: {},
-    clientThreadIds: [],
     sentLog: [],
     replayLog: [],
   };
@@ -193,20 +198,6 @@ export const PORT_MITM_HOOK_SOURCE = `(() => {
       if (mitm.opLog.length > 80) mitm.opLog.shift();
     } catch {}
   };
-  const logHandlerCall = (name, ok) => {
-    try {
-      const key = 'invoke>' + name + (ok ? '' : ':missing');
-      mitm.opCounts[key] = (mitm.opCounts[key] ?? 0) + 1;
-    } catch {}
-  };
-  // Deliver the awaited startConversation outcome to one party: the client
-  // pull claim (["resolve", importId, outcome]) plus the onSettled handler.
-  const deliverStartResolve = (record, party) => {
-    const outcome = record.outcome;
-    if (outcome == null || party.importId == null) return;
-    try { party.session.appPort.postMessage(['resolve', party.importId, devaluateValue(outcome)]); logPull('resolve:' + party.importId); } catch {}
-    party.importId = null;
-  };
   const realPostMessage = window.postMessage.bind(window);
   const parkedHandshakes = [];
   window.__harnessmixPendingPortHandshakesV1 = parkedHandshakes;
@@ -239,17 +230,6 @@ export const PORT_MITM_HOOK_SOURCE = `(() => {
   const hostRequests = new Map();
   const controlRequests = new Map();
   const mergeWaits = new Map();
-  // 26.1120 composer facade: clientThreadId ('client-new-thread:<uuid>') ->
-  // divert record. Both port sessions (local + durable) mirror the same
-  // startConversation call; the Host is invoked once and every party gets the
-  // same callback invocations.
-  const clientThreads = new Map();
-  // clientThreadId -> divert record still awaiting its Host thread/start
-  // response; mirrored sessions append themselves as parties while pending.
-  const pendingConversations = new Map();
-  // hostThreadId -> divert record while its first turn is in flight, so the
-  // turn/completed notification can settle the composer (onSettled).
-  const pendingTurns = new Map();
   let nextHostRequestOrdinal = 1;
   let nextControlOrdinal = 1;
 
@@ -306,21 +286,13 @@ export const PORT_MITM_HOOK_SOURCE = `(() => {
     }
   };
 
-  const requestHost = (session, promiseId, method, params, extra) => {
+  const requestHost = (session, promiseId, method, params) => {
     const id = 'harnessmix/port-mitm/' + (nextHostRequestOrdinal += 1);
     const entry = {
       session, promiseId, method,
-      ...(isRecord(extra) ? extra : {}),
       timer: setTimeout(() => {
         if (hostRequests.get(id) !== entry) return;
         hostRequests.delete(id);
-        if (entry.kind != null) {
-          // Synthetic (fire-and-forget facade divert): no client promise to
-          // reject; surface the timeout in the failure ring instead.
-          mitm.failures.push(String(method + ' timed out').slice(0, 300));
-          if (mitm.failures.length > 20) mitm.failures.shift();
-          return;
-        }
         rejectClient(session, promiseId, { message: method + ' timed out without a Host response' });
       }, ${HOST_REQUEST_TIMEOUT_MS}),
     };
@@ -373,14 +345,6 @@ export const PORT_MITM_HOOK_SOURCE = `(() => {
     }
   };
 
-  // Invoke an exported callback (['export', -N]) on the renderer side. This
-  // mirrors the capnweb shape the main process uses for facade callbacks:
-  // ['push', ['pipeline', -exportId, [], [payload]]].
-  // capnweb wire form wraps every plain data array one level deeper
-  // ([[elems]]); the receiving evaluator unwraps exactly that level and
-  // mark-dispatches anything else. Hand-written payloads carry bare arrays
-  // (empty arrays especially), which the evaluator would read as malformed
-  // marks and throw "unknown special value" mid-submission.
   const devaluateValue = (value) => {
     if (Array.isArray(value)) return [value.map((item) => devaluateValue(item))];
     if (value != null && typeof value === 'object') {
@@ -390,67 +354,10 @@ export const PORT_MITM_HOOK_SOURCE = `(() => {
     }
     return value;
   };
-  const invokeExport = (session, exportSpec, payload, name) => {
-    if (session == null || !Array.isArray(exportSpec) || exportSpec[0] !== 'export' || typeof exportSpec[1] !== 'number') {
-      if (typeof name === 'string') logHandlerCall(name, false);
-      return;
-    }
-    if (!session.liveExports.has(exportSpec[1])) {
-      // Released or never registered on this session: pushing at it would
-      // throw inside the UI evaluator and abort the whole session.
-      if (typeof name === 'string') logHandlerCall(name + ':stale', false);
-      return;
-    }
-    if (typeof name === 'string') logHandlerCall(name, true);
-    // The args array itself must NOT be wrapped (the pipeline evaluator adds
-    // its own unwrap level); only each argument is devaluated, so inner data
-    // arrays travel as [[elems]] exactly like native senders produce.
-    try { session.appPort.postMessage(['push', ['pipeline', exportSpec[1], [], Array.isArray(payload) ? payload.map((item) => devaluateValue(item)) : [payload]]]); } catch {}
-  };
-  // Invoke a method on an exported renderer SERVICE object (learned via
-  // handleServerFrame): ['push', ['pipeline', -exportId, [method], [args]]].
-  const invokeService = (session, exportId, methodName, args) => {
-    if (session == null || typeof exportId !== 'number' || exportId >= 0 || typeof methodName !== 'string') return;
-    try {
-      session.appPort.postMessage(['push', ['pipeline', exportId, [methodName], Array.isArray(args) ? args : [args]]]);
-      mitm.replayLog.push(session.hostId + ' -' + (-exportId) + ' ' + methodName);
-      if (mitm.replayLog.length > 20) mitm.replayLog.shift();
-    } catch {}
-  };
-  const settleDivertedTurn = (hostThreadId, errorDetail) => {
-    if (typeof hostThreadId !== 'string') return;
-    const record = pendingTurns.get(hostThreadId);
-    if (record == null) return;
-    pendingTurns.delete(hostThreadId);
-    record.settled = true;
-    // The startConversation outcome travels once through onSettled, delivered
-    // from the turn/start response ({status:'created',...}). A completed turn
-    // only cleans up the pending record; only an outcome that never got
-    // accepted settles here, as the failed shape the store understands.
-    // Either way the awaited facade promise must be resolved for every party
-    // that claimed its pull, or the submit orchestrator hangs forever.
-    record.outcome = errorDetail != null
-      ? { status: 'failed', conversationId: hostThreadId, firstTurn: { status: 'failed' }, message: errorDetail }
-      : record.outcome;
-    for (const party of record.parties) deliverStartResolve(record, party);
-    if (errorDetail == null || record.acceptanceSettled) return;
-    for (const party of record.parties) {
-      invokeExport(party.session, party.handlers.onSettled, [record.outcome], 'onSettled');
-    }
-  };
 
   const injectNotification = (method, params) => {
     if (typeof method !== 'string') return;
     if (method === 'thread/started' && isRecord(params)) rememberExternalThread(params.thread);
-    // The Host reports every terminal turn state as turn/completed; the
-    // projected turn carries the owning threadId (no top-level threadId).
-    if (method === 'turn/completed' && isRecord(params)) {
-      const turn = isRecord(params.turn) ? params.turn : null;
-      const tid = typeof params.threadId === 'string' ? params.threadId
-        : turn != null && typeof turn.threadId === 'string' ? turn.threadId : null;
-      const failed = turn != null && turn.status === 'failed';
-      settleDivertedTurn(tid, failed ? 'turn failed' : null);
-    }
     let injected = 0;
     for (const session of mitm.sessions) {
       if (session.hostId !== 'local') continue;
@@ -506,101 +413,6 @@ export const PORT_MITM_HOOK_SOURCE = `(() => {
     clearTimeout(entry.timer);
     if (entry.mergeKey != null) {
       settleMerge(entry.mergeKey, 'error' in value ? null : value.result);
-      return;
-    }
-    // Synthetic fire-and-forget facades (26.1120 startConversation divert):
-    // there is no client promise; the response drives callback invocations.
-    if (entry.kind === 'start-conversation') {
-      if ('error' in value) {
-        const message = String((isRecord(value.error) && value.error.message) || value.error || 'thread creation failed');
-        mitm.failures.push(('startConversation: ' + message).slice(0, 300));
-        if (mitm.failures.length > 20) mitm.failures.shift();
-        if (typeof entry.clientThreadId === 'string') pendingConversations.delete(entry.clientThreadId);
-        entry.record.outcome = {
-          status: 'failed', conversationId: entry.clientThreadId ?? '',
-          firstTurn: { status: 'failed' }, message,
-        };
-        for (const party of entry.record.parties) {
-          deliverStartResolve(entry.record, party);
-          invokeExport(party.session, party.handlers.onSettled, [entry.record.outcome], 'onSettled');
-        }
-        return;
-      }
-      const thread = isRecord(value.result) ? value.result.thread : null;
-      rememberExternalThread(thread);
-      if (typeof entry.clientThreadId === 'string') pendingConversations.delete(entry.clientThreadId);
-      if (isRecord(thread) && typeof thread.id === 'string') {
-        const record = entry.record;
-        record.hostThreadId = thread.id;
-        if (typeof entry.clientThreadId === 'string') {
-          clientThreads.set(entry.clientThreadId, thread.id);
-          mitm.clientThreadIds.push(entry.clientThreadId);
-          if (mitm.clientThreadIds.length > 60) mitm.clientThreadIds.shift();
-        }
-        const nowMs = Date.now();
-        const cwd = typeof record.cwd === 'string' ? record.cwd : null;
-        const title = typeof thread.title === 'string' ? thread.title : null;
-        for (const party of record.parties) {
-          // 26.1120 acceptance is driven entirely through the startConversation
-          // handler exports. afterConversationCreated fires the store binding
-          // (the UI's own reaction then calls bindSourceConversation,
-          // setConversationPresented and registerOwner over its direct
-          // channel); onFirstTurnReady feeds the conversation record. Never
-          // replay synthesized service frames with learned export ids here:
-          // their capnweb marks reference stale table entries and the UI's
-          // evaluator throws mid-submission ("no such export ID"), which
-          // aborts the orchestrator and fails the draft.
-          invokeExport(party.session, party.handlers.afterConversationCreated, [thread.id], 'afterConversationCreated');
-          invokeExport(party.session, party.handlers.onFirstTurnReady, [{
-            conversationId: thread.id, forkedFromId: null, hostId: party.session.hostId,
-            createdAt: nowMs, updatedAt: nowMs, recencyAt: nowMs, title, cwd,
-            environments: cwd != null ? [[{ environmentId: 'local', cwd, runtimeWorkspaceRoots: [cwd] }]] : [],
-            environmentSelectionEvidence: { source: 'live', updatedAt: nowMs },
-            gitInfo: null, hasUnreadTurn: true,
-          }], 'onFirstTurnReady');
-        }
-        if (record.input != null) {
-          pendingTurns.set(thread.id, record);
-          requestHost(record.parties[0]?.session ?? null, 0, 'turn/start', {
-            threadId: thread.id,
-            input: record.input,
-            ...(typeof record.clientUserMessageId === 'string' ? { clientUserMessageId: record.clientUserMessageId } : {}),
-          }, { kind: 'start-turn', paramsThreadId: thread.id });
-        }
-      }
-      return;
-    }
-    if (entry.kind === 'start-turn') {
-      if ('error' in value) {
-        const message = String((isRecord(value.error) && value.error.message) || value.error || 'turn failed to start');
-        mitm.failures.push(('startConversation turn: ' + message).slice(0, 300));
-        if (mitm.failures.length > 20) mitm.failures.shift();
-        settleDivertedTurn(entry.paramsThreadId, message);
-        return;
-      }
-      // 26.1120 acceptance: the awaited startConversation outcome reaches the
-      // store through the onSettled handler as {status, conversationId,
-      // firstTurn} (native frame CALL -180 {status:'created', firstTurn:{
-      // status:'accepted', turnId}}). The wrapper promise resolves as
-      // outcome-unknown on its own and falls back to this value; without it
-      // the submit orchestrator never progresses and the composer sticks at
-      // "creating chat".
-      const record = pendingTurns.get(entry.paramsThreadId);
-      if (record != null) {
-        record.acceptanceSettled = true;
-        const turnId = isRecord(value.result) && isRecord(value.result.turn) && typeof value.result.turn.id === 'string'
-          ? value.result.turn.id
-          : 'turn-' + Date.now().toString(36);
-        record.outcome = {
-          status: 'created',
-          conversationId: entry.paramsThreadId,
-          firstTurn: { status: 'accepted', turnId },
-        };
-        for (const party of record.parties) {
-          deliverStartResolve(record, party);
-          invokeExport(party.session, party.handlers.onSettled, [record.outcome], 'onSettled');
-        }
-      }
       return;
     }
     if (entry.session == null) return;
@@ -687,91 +499,37 @@ export const PORT_MITM_HOOK_SOURCE = `(() => {
           logOp(operation, args);
           if (operation === 'startConversation') {
             // 26.1120 composer facade: startConversation(options, handlers) is
-            // a fire-and-forget pipeline on the root capability — the renderer
-            // never sends thread/start or turn/start for a submission, so the
-            // sendRequest rules below cannot see it. With a selected Harness
-            // Mix carrier, divert: translate to Host thread/start + turn/start
-            // and mimic the facade callbacks so the composer does not hang.
-            const options = isRecord(args[0]) ? args[0] : {};
-            const handlers = isRecord(args[1]) ? args[1] : {};
-            const clientThreadId = typeof handlers.clientThreadId === 'string' ? handlers.clientThreadId : null;
-            const messageThreadId = typeof options.messageThreadId === 'string' ? options.messageThreadId : null;
-            const knownThreadId = messageThreadId != null
-              ? (clientThreads.get(messageThreadId) ??
-                (mitm.externalThreadIds.has(messageThreadId) ? messageThreadId : null))
-              : (clientThreads.get(clientThreadId) ?? null);
-            const pending = clientThreadId != null ? pendingConversations.get(clientThreadId) : null;
+            // a fire-and-forget pipeline on the root capability. The 0e7a4e5
+            // divert stole this push and mimicked the acceptance callbacks —
+            // that desyncs the capnweb import/export tables on both sides
+            // (import ids are non-monotonic: stream frames allocate and
+            // trailing-delete, so a stolen push shifts every later id and
+            // both readLoops die with "no such export ID" under real traffic).
+            // Instead, rewrite VALUES only: with a selected Harness Mix
+            // carrier and a brand-new draft, point
+            // collaborationMode.settings.model at the carrier. The frame
+            // keeps its exact structure, both tables stay aligned, main's
+            // request manager copies settings.model straight into the stdio
+            // thread/start (verified in app-server-host.js: model is taken
+            // as i?.settings.model ?? null), the shim routes that carrier to
+            // the Host, and the manager itself drives the native acceptance
+            // chain (afterConversationCreated / onFirstTurnReady / onSettled).
+            const options = isRecord(args[0]) ? args[0] : null;
+            const handlers = isRecord(args[1]) ? args[1] : null;
+            const clientThreadId = handlers != null && typeof handlers.clientThreadId === 'string' ? handlers.clientThreadId : null;
+            const messageThreadId = options != null && typeof options.messageThreadId === 'string' ? options.messageThreadId : null;
             // Emergency pause switch: survives webview reloads via
             // localStorage; while set, every submission stays on the
-            // official route so a crash loop cannot re-divert.
-            const carrierSelected = mitm.selectedModel !== null &&
-              (() => { try { return window.localStorage.getItem('harnessmixDivertPaused') !== '1'; } catch { return true; } })();
-            // Divert when: the same draft is already in flight (mirror), the
-            // submission targets a thread we diverted (follow-up), or it is a
-            // brand-new draft (no messageThreadId). Follow-ups naming a thread
-            // we do not own (official threads) stay on the official route.
-            const divertable = pending != null || knownThreadId != null ||
-              (messageThreadId == null && clientThreadId != null);
-            if (carrierSelected && divertable) {
-              const party = { session, handlers, importId: null, expectedImportId: promiseId };
-              // Register the fresh handler exports as live so our own
-              // invocations pass the stale-export guard below.
-              for (const value of Object.values(handlers)) {
-                if (Array.isArray(value) && value[0] === 'export' && typeof value[1] === 'number') session.liveExports.add(value[1]);
-              }
-              if (pending != null) {
-                // Mirror session: same clientThreadId already in flight.
-                if (!pending.parties.some((existing) => existing.session === session)) pending.parties.push(party);
-                session.pendingStartPull = pending;
-                // Keep main's export table aligned: it never sees the stolen
-                // push, so it must see a placeholder push instead or every
-                // later pull resolves against a shifted table.
-                return ['push', ['pipeline', 0, ['__harnessmixDivertedPlaceholder'], []]];
-              }
-              if (knownThreadId != null) {
-                // Follow-up turn on an already diverted thread. Desktop nests
-                // composer input as [[items]]; the Host's prepareInput wants a
-                // flat item list.
-                const record = {
-                  parties: [party], handlers, hostThreadId: knownThreadId, settled: false,
-                  outcome: null, acceptanceSettled: false,
-                };
-                pendingTurns.set(knownThreadId, record);
-                session.pendingStartPull = record;
-                requestHost(session, 0, 'turn/start', {
-                  threadId: knownThreadId,
-                  ...(Array.isArray(options.input) ? { input: options.input.flat(1) } : {}),
-                  ...(typeof options.clientUserMessageId === 'string' ? { clientUserMessageId: options.clientUserMessageId } : {}),
-                }, { kind: 'start-turn', paramsThreadId: knownThreadId });
-                mitm.counts.conversations += 1;
-                return ['push', ['pipeline', 0, ['__harnessmixDivertedPlaceholder'], []]];
-                return null;
-              }
-              // Brand-new draft: create the Host thread, then chain its first
-              // turn when thread/start responds (handleHostFrame).
-              const record = {
-                parties: [party], handlers, hostThreadId: null, settled: false,
-                outcome: null, acceptanceSettled: false,
-                cwd: typeof options.cwd === 'string' ? options.cwd : null,
-                // Composer input arrives as [[items]]; flatten for the Host.
-                input: Array.isArray(options.input) ? options.input.flat(1) : [],
-                clientUserMessageId: typeof options.clientUserMessageId === 'string' ? options.clientUserMessageId : null,
-              };
-              pendingConversations.set(clientThreadId, record);
-              session.pendingStartPull = record;
-              if (pendingConversations.size > 40) {
-                const oldest = pendingConversations.keys().next().value;
-                pendingConversations.delete(oldest);
-              }
-              requestHost(session, 0, 'thread/start', {
-                model: mitm.selectedModel,
-                ...(record.cwd != null ? { cwd: record.cwd } : {}),
-                ...(typeof mitm.selectedCodexAccountId === 'string' ? { __harnessmixAccountId: mitm.selectedCodexAccountId } : {}),
-                ...(clientThreadId != null ? { clientThreadId } : {}),
-                threadSource: 'user',
-              }, { kind: 'start-conversation', record, clientThreadId });
-              mitm.counts.conversations += 1;
-              return ['push', ['pipeline', 0, ['__harnessmixDivertedPlaceholder'], []]];
+            // official route.
+            const paused = (() => { try { return window.localStorage.getItem('harnessmixDivertPaused') === '1'; } catch { return false; } })();
+            const settings = options != null && isRecord(options.collaborationMode) && isRecord(options.collaborationMode.settings)
+              ? options.collaborationMode.settings
+              : null;
+            if (!paused && mitm.selectedModel !== null && settings != null &&
+                typeof settings.model === 'string' && messageThreadId == null && clientThreadId != null) {
+              settings.model = mitm.selectedModel;
+              mitm.counts.substituted += 1;
+              logOp('substitute', [mitm.selectedModel]);
             }
           }
           if (operation === 'subscribe' && isRecord(args[0])) {
@@ -873,26 +631,6 @@ export const PORT_MITM_HOOK_SOURCE = `(() => {
     }
     if (kind === 'pull' && typeof frame[1] === 'number') {
       logPull(frame[1]);
-      // Claim the await of a diverted startConversation. The client numbered
-      // the stolen call's import by its push ordinal on this session
-      // (promiseId), so a pull for that exact id is ours to answer; relaying
-      // it would make main throw "no such export ID" and abort the submit.
-      let claimedParty = null;
-      let claimedRecord = null;
-      const pools = [pendingConversations, pendingTurns];
-      for (const pool of pools) {
-        for (const record of pool.values()) {
-          const party = record.parties.find((p) => p.session === session &&
-            p.expectedImportId === frame[1] && p.importId == null);
-          if (party != null) { claimedParty = party; claimedRecord = record; break; }
-        }
-        if (claimedParty != null) break;
-      }
-      if (claimedParty != null) {
-        claimedParty.importId = frame[1];
-        deliverStartResolve(claimedRecord, claimedParty);
-        return null;
-      }
       const routeKey = session.hostId + ':' + frame[1];
       const diverted = session.diverted.get(routeKey);
       if (diverted != null) {
@@ -919,9 +657,8 @@ export const PORT_MITM_HOOK_SOURCE = `(() => {
   const handleServerFrame = (session, frame) => {
     if (!Array.isArray(frame) || frame.length < 2) return frame;
     mitm.counts.serverFrames += 1;
-    // Learn renderer service exports from main->renderer method calls so the
-    // startConversation divert can replay conversation-acceptance calls
-    // (bindSourceConversation / setConversationPresented / registerOwner).
+    // Learn renderer service exports from main->renderer method calls
+    // (methodName -> export id); diagnostics for the direct-channel traffic.
     if (frame[0] === 'push' && Array.isArray(frame[1]) && frame[1][0] === 'pipeline') {
       const id = frame[1][1];
       const path = frame[1][2];
@@ -968,18 +705,12 @@ export const PORT_MITM_HOOK_SOURCE = `(() => {
       mergeCandidates: new Set(),
       mergeParams: new Map(),
       // Renderer service objects learned from relayed main->renderer calls
-      // (methodName -> negative export id), used to replay the conversation
-      // acceptance calls for diverted startConversation submits.
+      // (methodName -> negative export id), diagnostics only.
       serviceMethods: new Map(),
-      // A diverted startConversation whose facade promise is still unclaimed:
-      // the next client pull on this session is the await of that call, and
-      // must be answered with ["resolve", importId, outcome] ourselves.
-      pendingStartPull: null,
       // Renderer-side export ids (negative) this session is known to still
-      // have live: handler exports captured at divert time and subscription
-      // listeners. Main->UI "release" frames retire them; pushing a pipeline
-      // at a retired export makes the UI evaluator throw and kills the whole
-      // session (the webview then reloads and resubmits drafts in a loop).
+      // have live: subscription listeners observed on the relay. Main->UI
+      // "release" frames retire them; pushing a pipeline at a retired export
+      // makes the UI evaluator throw and kills the whole session.
       liveExports: new Set(),
       attachedAt: Date.now(),
     };
@@ -1055,38 +786,9 @@ export const PORT_MITM_HOOK_SOURCE = `(() => {
   // preload forwards that port to main over ipc. Main reaches long-lived
   // renderer services (bindSourceConversation, setConversationPresented,
   // registerOwner) on this channel — never across the intercepted manager
-  // sessions. Intercept it exactly like the manager handshake: hold the
-  // main seat, relay to real main through a substituted pair, learn the
-  // acceptance frames verbatim, and replay them (ids substituted) for
-  // diverted startConversation submits.
+  // sessions. Relay it verbatim (a substituted relay pair keeps the seats
+  // straight) and keep a passive copy of the frames for diagnostics.
   const appHostSeats = [];
-  const deliverAppHostAcceptance = (methodName, substituteFrom, substituteTo, fallbackArgs) => {
-    const learned = appHostLearned[methodName];
-    let frame;
-    if (learned != null) {
-      frame = JSON.parse(JSON.stringify(learned));
-      const walk = (node) => {
-        if (typeof node === 'string') {
-          if (appHostLearnedIds.clientThreadId != null && node === appHostLearnedIds.clientThreadId && substituteFrom != null) return substituteFrom;
-          if (appHostLearnedIds.threadId != null && node === appHostLearnedIds.threadId && substituteTo != null) return substituteTo;
-          return node;
-        }
-        if (Array.isArray(node)) { for (let i = 0; i < node.length; i++) node[i] = walk(node[i]); return node; }
-        if (node != null && typeof node === 'object') { for (const k of Object.keys(node)) node[k] = walk(node[k]); return node; }
-        return node;
-      };
-      frame = walk(frame);
-    } else {
-      frame = ['push', ['pipeline', methodName === 'registerOwner' ? -67 : methodName === 'setConversationPresented' ? -138 : -66, [methodName], fallbackArgs]];
-    }
-    try {
-      // Mirror the preload's own main->UI delivery: window MessageEvent.
-      window.dispatchEvent(new MessageEvent('message', { data: frame, origin: window.location.origin, source: window }));
-      mitm.replayLog.push('win ' + methodName);
-      if (mitm.replayLog.length > 20) mitm.replayLog.shift();
-      return 1;
-    } catch { return 0; }
-  };
   const attachAppHost = (uiSeat, mainEnd) => {
     // uiSeat = the port the renderer handed over (main's seat on the wire);
     // mainEnd = my relay end toward the REAL main process.
@@ -1096,7 +798,10 @@ export const PORT_MITM_HOOK_SOURCE = `(() => {
       try { mainEnd.postMessage(event.data, event.ports && event.ports.length > 0 ? [...event.ports] : undefined); } catch {}
     };
     mainEnd.onmessage = (event) => {
-      try { learnAppHostFrame(event.data); } catch {}
+      try {
+        mitm.sentLog.push(JSON.stringify(event.data).slice(0, 600));
+        if (mitm.sentLog.length > 60) mitm.sentLog.shift();
+      } catch {}
       try { uiSeat.postMessage(event.data, event.ports && event.ports.length > 0 ? [...event.ports] : undefined); } catch {}
     };
     try { uiSeat.start?.(); mainEnd.start?.(); } catch {}
@@ -1302,6 +1007,7 @@ const PORT_MITM_STATUS_EXPRESSION = `(() => {
     reason: 'port-mitm-bridge',
     sessions: Array.isArray(mitm.sessions) ? mitm.sessions.length : 0,
     diverted: mitm.counts?.diverted ?? 0,
+    substituted: mitm.counts?.substituted ?? 0,
     relayed: mitm.counts?.relayed ?? 0,
     injected: mitm.counts?.injected ?? 0,
     merged: mitm.counts?.merged ?? 0,

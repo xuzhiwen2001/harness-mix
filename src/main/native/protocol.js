@@ -900,11 +900,17 @@ class NativeProtocol {
       // 插件宿主等）——它们不属于 Harness Mix 的托管范围。拒绝用户预热会迫使
       // Desktop 回退到自己的原生执行路径，同一条消息双执行、侧边栏出现重复会话。
       if (params.ephemeral && params.threadSource && params.threadSource !== 'user') throw new Error('Ephemeral background thread is not supported');
+      // Desktop 26.1120 在带环境配置的路径上把 cwd 挪进 environments[0] 并将顶层
+      // cwd 置空（app-server-host.js: o.cwd=void 0, o.environments=[{cwd,...}]）。
+      // 草稿提交两种形状都会出现，取第一个有 cwd 的位置。
+      const cwd = params.cwd ?? (Array.isArray(params.environments)
+        ? params.environments.find(entry => entry && typeof entry.cwd === 'string')?.cwd ?? null
+        : null);
       const isWorktree = params.worktree === true || params.options?.worktree === true;
       const selectedModel = accountContext && typeof params.model === 'string'
         ? (await this.runtime.describe(id)).models.find(model => model.id === params.model)
         : await this.resolveModel(id, effectiveRoute.model);
-      const created = await this.runtime.createThread({ harnessId: id, cwd: params.cwd, ephemeral: params.ephemeral === true,
+      const created = await this.runtime.createThread({ harnessId: id, cwd, ephemeral: params.ephemeral === true,
         worktree: isWorktree,
         options: {
           model: selectedModel, thinking: effectiveRoute.thinkingOptionId, permissionMode: effectiveRoute.permissionModeId,
@@ -1031,7 +1037,9 @@ class NativeProtocol {
         sandbox: perms?.sandboxPolicy ?? { type: 'workspaceWrite', writableRoots: [thread.cwd], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false }, reasoningEffort: null };
     }
     if (method === 'turn/start') {
-      const { text, attachments } = await prepareInput(params.input, thread.cwd);
+      // Desktop 在部分路径上把 composer 输入嵌套为 [[items]]（渲染层 store 形状）；
+      // stdio 契约是扁平列表，拍平一层对扁平输入无操作，对嵌套输入是纠正。
+      const { text, attachments } = await prepareInput(Array.isArray(params.input) ? params.input.flat(1) : params.input, thread.cwd);
       // Desktop 停止任务后的「继续」（resume_interrupted_task 等）发送空输入回合：官方 app-server
       // 将其解释为继续被打断的任务。原生 harness 无空回合原语，在此契约边界翻译为显式继续
       // 指令投递；正常 composer 提交在 Desktop 侧已保证非空，空输入只会来自继续类触发。

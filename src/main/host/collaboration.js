@@ -111,7 +111,7 @@ const BUILT_IN_TEAM_TEMPLATES = Object.freeze([
       { name: 'WorkerPro', role: '复杂环境修复、核心算法实现、实验系统重构与关键问题复现。可用 run-experiment、experiment-bridge、dse-loop、system-profile 等执行类技能；需要独立评审时委派 Reviewer', agent: 'codex', model: { id: 'gpt-6.2-sol', name: 'gpt-6.2-sol' }, thinking: 'medium' },
       { name: 'WorkerLite', role: '通用端到端执行：实验准备、GPU 运行、CPU 分析核验、排障与交付。启动 GPU 训练必须用后台进程（nohup/Start-Process），记下 PID 与日志路径后轮询日志/checkpoint 汇报进度（轮询间隔 < 10 分钟），训练完成的那次任务负责汇总结果。可用 run-experiment、monitor-experiment、training-check、qzcli 等执行监控类技能', agent: 'zcode', model: { id: 'glm-5.3', name: 'glm-5.3' }, thinking: 'max' },
       { name: 'Reviewer', role: '独立质疑研究设计、创新性、结果解释与论文主张。只运行纯审技能（research-review、kill-argument、experiment-audit、paper-claim-audit、novelty-check、cs-meta-review）；不运行 auto-review-loop / auto-paper-improvement-loop 等审改一体循环，不落任何修复，发现交回执行域', agent: 'codex', model: { id: 'gpt-6.2-astra', name: 'gpt-6.2-astra' }, thinking: 'medium' },
-      { name: 'PaperWriter', role: '论文结构、方法与实验表述、图表、附录及审稿回应。可用 paper-write、paper-compile、paper-figure、overleaf-sync 等写作技能，auto-paper-improvement-loop 等收敛循环归本角色；投稿类单人全流程仅在无活跃团队任务时使用', agent: 'antigravity', model: { id: 'gemini-4-neon', name: 'gemini-4-neon' }, thinking: 'high' },
+      { name: 'PaperWriter', role: '论文结构、方法与实验表述、图表、附录及审稿回应。可用 paper-write、paper-compile、paper-figure、overleaf-sync 等写作技能，auto-paper-improvement-loop 等收敛循环归本角色；投稿类单人全流程仅限脱离团队编成的独立会话使用', agent: 'antigravity', model: { id: 'gemini-4-neon', name: 'gemini-4-neon' }, thinking: 'high' },
     ],
   },
 ]);

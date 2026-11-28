@@ -701,7 +701,11 @@ export const PORT_MITM_HOOK_SOURCE = `(() => {
                 (mitm.externalThreadIds.has(messageThreadId) ? messageThreadId : null))
               : (clientThreads.get(clientThreadId) ?? null);
             const pending = clientThreadId != null ? pendingConversations.get(clientThreadId) : null;
-            const carrierSelected = mitm.selectedModel !== null;
+            // Emergency pause switch: survives webview reloads via
+            // localStorage; while set, every submission stays on the
+            // official route so a crash loop cannot re-divert.
+            const carrierSelected = mitm.selectedModel !== null &&
+              (() => { try { return window.localStorage.getItem('harnessmixDivertPaused') !== '1'; } catch { return true; } })();
             // Divert when: the same draft is already in flight (mirror), the
             // submission targets a thread we diverted (follow-up), or it is a
             // brand-new draft (no messageThreadId). Follow-ups naming a thread

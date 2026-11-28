@@ -235,7 +235,13 @@ class LiveSidebarAgentIconRow implements SidebarAgentIconRow {
     marker.style.flex = "none";
     marker.style.pointerEvents = "none";
     marker.append(createRendererAgentIcon(agent, 14, this.element.ownerDocument));
-    titleTrigger.insertBefore(marker, title);
+    // Append as the LAST child of the title trigger. Inserting before a
+    // managed child (the title) races the host reconciler during sidebar
+    // re-renders and crashes it with NotFoundError on insertBefore, which
+    // floods global-error and reload-loops the webview. A trailing node is
+    // the position host appends tolerate; removals still target only their
+    // own nodes, and clear() below reaps our leftovers.
+    titleTrigger.append(marker);
   }
 
   clear(): void {

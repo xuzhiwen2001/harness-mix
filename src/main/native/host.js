@@ -160,7 +160,13 @@ async function runNativeHost() {
   // app-server, otherwise per-thread configs referencing them fail config loading.
   const passthrough = process.argv.slice(2);
   const officialArgs = passthrough.includes('--listen') ? passthrough : [...passthrough, '--listen', 'stdio://'];
-  const official = sidecar ? null : spawn(stock, officialArgs, { env, windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'] });
+  // Desktop 26.1120 的 manager 会监视 app-server 子进程的 stderr：任何一行输出（stock
+  // CLI 的 JSON 日志、本进程的启动横幅都算）即判 connection-failed，UI 随之重载循环。
+  // 因此官方子进程的 stderr 落盘而非 inherit，本进程在非 sidecar 腿上也不得向 stderr
+  // 打印任何内容——诊断一律走 host-traffic 日志。
+  const officialErrPath = path.join(path.dirname(trafficLog), 'official-stderr.log');
+  const officialErr = sidecar ? 'inherit' : fs.openSync(officialErrPath, 'a');
+  const official = sidecar ? null : spawn(stock, officialArgs, { env, windowsHide: true, stdio: ['pipe', 'pipe', officialErr] });
   // official 异常退出后迟到的 stdin.write 会异步抛 EPIPE，无监听即 crash 宿主；退出由 close() 路径处理
   official?.stdin.on('error', () => {});
   const forwarded = new Map();
@@ -184,7 +190,7 @@ async function runNativeHost() {
         }
       }
       write(value);
-    } catch (error) { console.error('[Harness Mix protocol]', error.message); }
+    } catch (error) { traffic('protocol-error', error.message); }
   });
   const input = readline.createInterface({ input: process.stdin });
   let closing = false;
@@ -229,21 +235,22 @@ async function runNativeHost() {
         official.stdin.write(`${JSON.stringify(message)}\n`);
       } catch (error) {
         if (message?.method && message.id !== undefined) write({ id: message.id, error: { code: -32603, message: error.message } });
-        else console.error('[Harness Mix host]', error.message);
+        else traffic('input-error', error.message);
       }
     })();
   });
   input.on('close', () => void close());
   process.once('SIGTERM', () => void close());
   process.once('SIGINT', () => void close());
-  official?.on('error', error => { console.error(error); void close(); });
+  official?.on('error', error => { traffic('official-spawn-error', error.message); void close(); });
   official?.on('exit', () => { void close(); });
   await ready;
   // 线程索引加载完成后补发持久化外部线程的 thread/started：转正重发修复上线前
   // 创建的会话没有这条宣告，Desktop 重启后侧栏 state db 里不会有它们
   protocol.announcePersistedThreads();
-  console.error(sidecar
-    ? '[Harness Mix] external Harness sidecar ready; official account queries start on demand'
-    : '[Harness Mix] official Codex passthrough + external Harness routes via HostRuntime/ProtocolCore');
+  if (sidecar) console.error('[Harness Mix] external Harness sidecar ready; official account queries start on demand');
+  // 非 sidecar 腿的 stderr 直通 Desktop（26.1120 manager 视任何输出为连接失败），
+  // 就绪横幅只记流量日志，不上 stderr。
+  else traffic('boot', 'official Codex passthrough + external Harness routes via HostRuntime/ProtocolCore');
 }
 module.exports = { runNativeHost };

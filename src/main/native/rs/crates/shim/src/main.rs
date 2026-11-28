@@ -266,11 +266,11 @@ fn run() -> io::Result<i32> {
     }
 
     #[cfg(not(unix))]
-    supervise(command, exe_dir)
+    supervise(command, exe_dir, server)
 }
 
 #[cfg(not(unix))]
-fn supervise(mut command: Command, exe_dir: &Path) -> io::Result<i32> {
+fn supervise(mut command: Command, exe_dir: &Path, server: bool) -> io::Result<i32> {
     let mut child = command.spawn()?;
     let child_stdin = child
         .stdin
@@ -295,20 +295,37 @@ fn supervise(mut command: Command, exe_dir: &Path) -> io::Result<i32> {
         drop(writer);
     });
     let output = pump(child_stdout, io::stdout());
-    // Tee stderr: forward live and keep the tail for the invocation journal.
     let tail = Arc::new(Mutex::new(Vec::<u8>::new()));
     let tail_writer = Arc::clone(&tail);
+    // Desktop 26.1120 treats any line on the app-server child's stderr as
+    // connection-failed and the UI then reload-loops. On the server leg the
+    // node host (and everything below it) must therefore never write to this
+    // stderr: tee into a file next to the shim instead. Passthrough children
+    // keep the live stderr tee — stock behaves exactly as when Desktop
+    // spawned it directly.
+    let sink: Box<dyn Write + Send> = if server {
+        match fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(exe_dir.join("server-stderr.log"))
+        {
+            Ok(file) => Box::new(file),
+            Err(_) => Box::new(io::sink()),
+        }
+    } else {
+        Box::new(io::stderr())
+    };
     let error = thread::spawn(move || {
         let mut reader = child_stderr;
-        let mut stderr = io::stderr();
+        let mut sink = sink;
         let mut buffer = [0u8; 4096];
         loop {
             match reader.read(&mut buffer) {
                 Ok(0) | Err(_) => break,
                 Ok(count) => {
                     let chunk = &buffer[..count];
-                    let _ = stderr.write_all(chunk);
-                    let _ = stderr.flush();
+                    let _ = sink.write_all(chunk);
+                    let _ = sink.flush();
                     if let Ok(mut tail) = tail_writer.lock() {
                         tail.extend_from_slice(chunk);
                         if tail.len() > 4096 {

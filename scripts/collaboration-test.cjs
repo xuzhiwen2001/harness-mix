@@ -1015,6 +1015,12 @@ async function main() {
     assert.match(settledOneOffJob.error, /原生策略仍要求确认/);
 
     console.log('PASS: real MCP stdio → authenticated Host → parallel native-session adapters → results/follow-up/cancellation, ownership and shared review');
-  } finally { transport.stop(); await rt.close(); }
+  } finally {
+    transport.stop();
+    await rt.close();
+    // rt.close() 返回后句柄表已空，但 Windows 上仍有一个 _getActiveHandles
+    // 不报告的残留 keeper 吊住事件循环（实测偶发，与协作断言无关）——显式退出。
+    process.exit(process.exitCode ?? 0);
+  }
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

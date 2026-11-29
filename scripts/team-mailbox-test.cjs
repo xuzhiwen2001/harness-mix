@@ -71,13 +71,45 @@ async function main() {
   persisted[0].messages[1].deliveryBy[bee.id] = 'mailbox';
   await fs.writeFile(teamFile, JSON.stringify(persisted));
   const rt2 = new HostRuntime({ dataDirectory: path.join(root, 'data') });
-  await rt2.store.load();
+  rt2.threads = await rt2.store.load();
   await rt2.collaboration.initialize();
   const reloaded = rt2.collaboration.teams.get(team.id);
   assert.equal(reloaded.status, 'completed');
   assert.equal(rt2.collaboration.teamView(reloaded).members[0].unread, 0, '重启加载时滞留 mailbox 也被清扫为 acknowledged');
   assert.equal(reloaded.messages[1].deliveryBy[bee.id], 'acknowledged');
   await rt2.close();
+
+  // 5) 双 Host 对账：两个 collaboration 实例共享 teams.json，B 实例的内存视图
+  // 停在自己的 initialize 时刻。A 写入新任务后，B 的 inspectTeam 必须对账出
+  // 新任务（否则 UI 团队卡片冻结在启动快照）；B 在对账后的视图上变更并保存，
+  // 不得用整表覆盖抹掉 A 的任务（读旧写新的数据丢失）。
+  const rtB = new HostRuntime({ dataDirectory: path.join(root, 'data') });
+  const rtA2 = new HostRuntime({ dataDirectory: path.join(root, 'data') });
+  try {
+    // B 先冷加载（冻结视图），A 后写入——复现「sidecar 先 boot、main 后登记」
+    rtB.threads = await rtB.store.load();
+    rtB.adapters.set('lead', lead); rtB.status.lead = { available: true };
+    rtB.adapters.set('worker', worker); rtB.status.worker = { available: true };
+    await rtB.collaboration.initialize();
+    const parentB = rtB.threads.find(t => t.id === parent.id);
+    assert.ok(parentB, 'B 实例持有主导者线程记录');
+    rtA2.threads = await rtA2.store.load();
+    rtA2.adapters.set('lead', lead); rtA2.status.lead = { available: true };
+    rtA2.adapters.set('worker', worker); rtA2.status.worker = { available: true };
+    await rtA2.collaboration.initialize();
+    const parentA = rtA2.threads.find(t => t.id === parent.id);
+    await rtA2.collaboration.teamCall(parentA.id, 'assign_team_task', { team_id: team.id, title: 't2-fresh', description: 'd2', assignee: bee.id });
+    const inspectB = await rtB.collaboration.inspectTeam(parentB.id, team.id);
+    assert.ok(inspectB.team.tasks.some(task => task.title === 't2-fresh'), 'B 实例 inspect 对账出 A 的新任务');
+    const freshTaskB = inspectB.team.tasks.find(task => task.title === 't2-fresh');
+    await rtB.collaboration.teamCall(parentB.id, 'update_team_task', { team_id: team.id, task_id: freshTaskB.id, status: 'completed' });
+    const teamFileB = path.join(root, 'data', 'collaboration', 'teams.json');
+    const persistedB = JSON.parse(await fs.readFile(teamFileB, 'utf8'));
+    const teamAfter = (Array.isArray(persistedB) ? persistedB : []).find(t => t.id === team.id);
+    assert.ok(teamAfter.tasks.some(task => task.title === 't1'), 'B 侧保存保留 A 更早登记的任务');
+    assert.ok(teamAfter.tasks.some(task => task.title === 't2-fresh'), 'B 侧保存保留对账任务');
+    assert.equal(teamAfter.tasks.find(task => task.title === 't2-fresh').status, 'completed', 'B 的变更真实落盘');
+  } finally { await rtB.close(); await rtA2.close(); }
   console.log('team-mailbox-test: all assertions passed');
 }
 

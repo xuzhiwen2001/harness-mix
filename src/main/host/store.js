@@ -55,6 +55,7 @@ class Store {
   async #drain() {
     if (this.writing) return;
     this.writing = true;
+    let lastError;
     while (this.pendingData) {
       const data = this.pendingData;
       this.pendingData = null;
@@ -83,13 +84,24 @@ class Store {
           }
         }
         this.backupPending = false;
+        lastError = undefined;
         for (const r of resolvers) r();
       } catch (error) {
+        lastError = error;
         await fs.unlink(tmpFile).catch(() => {});
         for (const r of rejecters) r(error);
       }
     }
     this.writing = false;
+    // 写入窗口内新排队的 load：drain 进入循环后才 push 进 pendingResolvers，
+    // 不会被上面的 resolvers 捕获。此刻全部已提交写入都已落盘，直接放行；
+    // 否则晚到 waiter 会挂到下一次 save 才被顺带释放——没有后续写入时就是
+    // 永久死等（协作测试曾因此整体挂死：reconcile 让 teamStore.load 的频率
+    // 变成每次团队调用一次，踩中此窗口只是时间问题）。
+    const lateResolvers = this.pendingResolvers.splice(0);
+    const lateRejecters = this.pendingRejecters.splice(0);
+    if (lastError) for (const r of lateRejecters) r(lastError);
+    else for (const r of lateResolvers) r();
   }
 }
 

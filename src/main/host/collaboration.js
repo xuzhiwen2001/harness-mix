@@ -600,10 +600,30 @@ ${instruction}`;
       if (teamId) throw new Error('Unknown team or caller is not a team participant');
       return { team: null, snapshots: [] };
     }
+    participant.team = await this.#reconcileTeam(participant.team);
     return {
       team: this.teamView(participant.team),
       snapshots: (participant.team.history || []).map(snapshot => ({ ...snapshot, team: { ...snapshot.team } })),
     };
+  }
+
+  // 双 Host 共享 teams.json：团队状态可能被另一 Host 更新（lead 回合在 main 腿
+  // 执行，成员 CLI 回信可能命中任一实例），而本进程视图只在 initialize 加载一次。
+  // 直接伺服旧视图会把团队卡片冻结在启动快照；在旧视图上变更再保存更会用整表
+  // 覆盖抹掉另一 Host 新登记的任务/消息。读与写之前先对账磁盘：磁盘较新则采纳
+  // 其全部数据字段；driver 重建并发计数（ast/pending/stop/inFlight 不持久化，
+  // 与 saveTeams 的剥离面一致），running 状态原样保留——那可能是另一 Host 正
+  // 在跑的编排，不能按重启语义翻成 interrupted。
+  async #reconcileTeam(team) {
+    let fresh = null;
+    try {
+      const disk = await this.teamStore.load();
+      fresh = (Array.isArray(disk) ? disk : []).find(entry => entry.id === team.id) ?? null;
+    } catch { return team; }
+    if (!fresh || (fresh.updatedAt ?? 0) <= (team.updatedAt ?? 0)) return team;
+    if (fresh.driver) { fresh.driver.ast = undefined; fresh.driver.pending = new Set(); fresh.driver.stop = false; fresh.driver.inFlight = 0; }
+    Object.assign(team, fresh);
+    return team;
   }
 
   refreshTeamStatus(team) {
@@ -937,6 +957,7 @@ ${instruction}`;
     }
 
     const participant = this.teamFor(principal, args.team_id);
+    participant.team = await this.#reconcileTeam(participant.team);
     const { team } = participant;
     if (name === 'get_team_state') return this.teamView(team);
     if (name === 'run_team_script') {
@@ -1119,6 +1140,7 @@ ${instruction}`;
     }
     const participant = this.teamFor(threadId, args.teamId);
     if (participant.kind !== 'lead') throw new Error('团队操作仅限主导者线程');
+    participant.team = await this.#reconcileTeam(participant.team);
     const { team } = participant;
     if (action === 'interrupt') {
       await rt.cancel(threadId, { interrupt: true });

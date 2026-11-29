@@ -540,14 +540,24 @@ function create() {
         const options = { ...threadOptions(thread), ...(Object.keys(servers).length ? { config: Object.fromEntries(Object.entries(servers).map(([name, value]) => [`mcp_servers.${name}`, value])) } : {}) };
         let result;
         if (thread.restore) {
-          // 旧版 app-server 可能拒绝 resume 上的权限覆盖字段：降级重试不阻塞会话恢复
-          try {
-            result = await host.request('thread/resume', { threadId: thread.nativeSessionId, ...options });
-          } catch (error) {
-            const { approvalPolicy, approvalsReviewer, sandbox, ...fallback } = options;
-            if (approvalPolicy === undefined && sandbox === undefined && approvalsReviewer === undefined) throw error;
-            result = await host.request('thread/resume', { threadId: thread.nativeSessionId, ...fallback });
-          }
+          const resume = (opts) => host.request('thread/resume', { threadId: thread.nativeSessionId, ...opts });
+          // 两层降级都不阻塞会话恢复：①旧版 app-server 可能拒绝 resume 上的权限
+          // 覆盖字段，剥掉重试；②归档的会话拒绝 resume（用户在 UI 归档双投影
+          // 条目时出现），自动 thread/unarchive 后重试。
+          const attempt = async (opts) => {
+            try {
+              return await resume(opts);
+            } catch (error) {
+              if (/is archived/i.test(String(error.message))) {
+                await host.request('thread/unarchive', { threadId: thread.nativeSessionId });
+                return resume(opts);
+              }
+              const { approvalPolicy, approvalsReviewer, sandbox, ...fallback } = opts;
+              if (approvalPolicy === undefined && sandbox === undefined && approvalsReviewer === undefined) throw error;
+              return attempt(fallback);
+            }
+          };
+          result = await attempt(options);
         } else {
           result = await host.request('thread/start', options);
         }

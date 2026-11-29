@@ -463,7 +463,6 @@ function buildMemberCard(
   index: number,
   assigned: TeamTaskPayload[],
   payload: TeamCardPayload,
-  openThread?: TeamCardOptions["openThread"],
   userAction?: TeamUserAction,
   onOpenDrawer?: () => void,
 ): { card: HTMLElement; statusLabel: HTMLElement; cornerDot: HTMLElement; doneLabel: HTMLElement; progress: ProgressBarRefs; currentTask: HTMLElement; elapsed: HTMLElement; unread: HTMLElement } {
@@ -501,15 +500,10 @@ function buildMemberCard(
   const progress = progressBar(color, 4);
   copy.append(progress.root);
   card.append(avatar, copy);
-  // 右上角操作区：打开原生会话（↗）始终保留；「追问」需要 userAction。
+  // 右上角操作区：「追问」需要 userAction。成员会话是 subAgentThreadSpawn 投影，
+  // 侧栏没有对应行，跳原生会话必然失败（还会撞上原生 twin 的写者锁），因此不提供「↗」入口。
   const askRow = dom("span", undefined, "position:absolute;top:5px;right:6px;display:flex;align-items:center;gap:4px;max-width:72%");
   askRow.addEventListener("click", (event) => event.stopPropagation());
-  const childId = member.childId ?? member.child_thread_id;
-  if (childId && openThread) {
-    askRow.append(boardActionButton("↗", `打开 ${member.name} 的原生 Harness 会话`, () => {
-      void openThread(childId);
-    }));
-  }
   if (userAction && payload.lead_thread_id) {
     askRow.append(boardActionButton("追问", `以主导者身份向 ${member.name} 发送团队消息`, () => {
       const input = dom("input", undefined, "font:600 10px system-ui;padding:3px 6px;border-radius:6px;border:1px solid color-mix(in srgb,currentColor 22%,transparent);color:inherit;background:Canvas;min-width:96px;flex:1");
@@ -579,7 +573,7 @@ function buildMemberLane(
   member: TeamMemberPayload,
   index: number,
   payload: TeamCardPayload,
-  refs: { openThread?: TeamCardOptions["openThread"] | undefined; userAction?: TeamUserAction | undefined; onOpenDrawer: () => void },
+  refs: { userAction?: TeamUserAction | undefined; onOpenDrawer: () => void },
 ): MemberLaneRefs {
   const color = memberColor(index);
   const assigned = payload.tasks.filter((task) => task.assignee === member.id);
@@ -588,7 +582,7 @@ function buildMemberLane(
   lane.dataset.memberId = member.id;
   lane.dataset.status = member.display_status ?? "";
   lane.style.setProperty("--lane-color", color);
-  const cardRefs = buildMemberCard(member, index, assigned, payload, refs.openThread, refs.userAction, refs.onOpenDrawer);
+  const cardRefs = buildMemberCard(member, index, assigned, payload, refs.userAction, refs.onOpenDrawer);
   lane.append(cardRefs.card);
   const column = dom("div", undefined, `margin-top:9px;flex:1;min-height:0;display:flex;flex-direction:column;border-radius:12px;border:1px solid color-mix(in srgb,${color} 30%,transparent);background:color-mix(in srgb,${color} 7%,transparent)`);
   const columnHead = dom("div", undefined, "display:flex;align-items:flex-start;gap:6px;padding:8px 10px 5px");
@@ -706,7 +700,7 @@ function buildDrawer(
   snapshots: TeamHistoryEntry[],
   member: TeamMemberPayload,
   index: number,
-  refs: { openThread?: TeamCardOptions["openThread"] | undefined; onClose: () => void },
+  refs: { onClose: () => void },
 ): HTMLElement {
   const color = memberColor(index);
   const drawer = dom("div", "harness-mix-team-drawer");
@@ -721,12 +715,7 @@ function buildDrawer(
     labeledDom("strong", member.name, "font-size:12px;font-weight:720;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"),
     labeledDom("span", `${member.role} · ${stateLabel(member.display_status)}`, `font-size:9px;color:${stateColor(member.display_status)};opacity:.75;overflow:hidden;text-overflow:ellipsis;white-space:nowrap`),
   );
-  const childId = member.childId ?? member.child_thread_id;
-  if (childId && refs.openThread) {
-    head.append(boardActionButton("↗ 会话", `打开 ${member.name} 的原生 Harness 会话`, () => {
-      void refs.openThread!(childId);
-    }, color));
-  }
+  // 成员会话是 subAgentThreadSpawn 投影，侧栏没有对应行，「↗ 会话」必然失败，不提供。
   const close = boardActionButton("×", "关闭成员详情", refs.onClose);
   close.style.fontSize = "12px";
   head.append(avatar, copy, close);
@@ -834,7 +823,6 @@ function updateBoard(refs: BoardRefs, options: BoardUpdateOptions) {
     refs.lanesEl.replaceChildren();
     payload.members.forEach((member, index) => {
       const laneRefs = buildMemberLane(member, index, payload, {
-        openThread: options.openThread,
         userAction: options.userAction,
         onOpenDrawer: () => options.onSelectMember(member.id),
       });
@@ -1044,7 +1032,6 @@ function updateBoard(refs: BoardRefs, options: BoardUpdateOptions) {
   if (refs.drawerHost.style.display === "none" || signature !== refs.drawerSignature) {
     refs.drawerSignature = signature;
     refs.drawerHost.replaceChildren(buildDrawer(payload, lead, snapshots, member, memberIndex, {
-      openThread: options.openThread,
       onClose: () => options.onSelectMember(null),
     }));
     refs.drawerHost.style.display = "block";
@@ -1060,7 +1047,7 @@ function setFeedFilter(refs: BoardRefs, options: BoardUpdateOptions, filter: str
  * Collapsed summary panel
  * ------------------------------------------------------------------------- */
 
-function renderSummary(payload: TeamCardPayload, open: () => void, openThread?: TeamCardOptions["openThread"], userAction?: TeamUserAction) {
+function renderSummary(payload: TeamCardPayload, open: (memberId?: string) => void, userAction?: TeamUserAction) {
   const panel = dom("section", "harness-mix-team-panel", "box-sizing:border-box;border:1px solid color-mix(in srgb,currentColor 12%,transparent);border-radius:14px;background:color-mix(in srgb,Canvas 90%,transparent);box-shadow:0 8px 28px color-mix(in srgb,#000 7%,transparent);backdrop-filter:blur(18px);color:inherit;font:13px/1.4 system-ui,-apple-system,\"Segoe UI\",sans-serif;padding:12px 14px;display:grid;gap:10px;min-width:0");
   panel.dataset.teamId = payload.team_id;
   panel.dataset.teamStatus = payload.status;
@@ -1081,7 +1068,7 @@ function renderSummary(payload: TeamCardPayload, open: () => void, openThread?: 
   const button = dom("button", "harness-mix-team-open", "border:1px solid color-mix(in srgb,currentColor 13%,transparent);border-radius:8px;background:color-mix(in srgb,currentColor 5%,transparent);color:inherit;font:650 11px system-ui;padding:7px 10px;cursor:pointer;white-space:nowrap");
   button.type = "button";
   button.textContent = "展开详情";
-  button.addEventListener("click", open);
+  button.addEventListener("click", () => open());
   top.append(identity, summaryMetrics(payload), button);
   if (userAction && payload.lead_thread_id && payload.tasks.some((task) => ["interrupted", "pending"].includes(task.status))) top.append(continueButton(payload, userAction));
 
@@ -1092,8 +1079,12 @@ function renderSummary(payload: TeamCardPayload, open: () => void, openThread?: 
     chip.title = `${member.name} · ${member.role}`;
     chip.dataset.status = member.display_status ?? "";
     chip.style.setProperty("--lane-color", color);
-    wireOpenThread(chip, member.childId ?? member.child_thread_id, member.name, openThread);
-    if (chip.classList.contains("harness-mix-team-clickable")) chip.title = `${member.name} · ${member.role} · 点击打开原生会话`;
+    // 成员会话是 subAgentThreadSpawn 投影，侧栏没有对应行，跳原生会话必然失败；
+    // 芯片改为展开工作台并打开该成员的抽屉（任务/事件/消息都在里面）。
+    chip.classList.add("harness-mix-team-clickable");
+    chip.style.cursor = "pointer";
+    chip.title = `${member.name} · ${member.role} · 点击查看成员详情`;
+    chip.addEventListener("click", () => open(member.id));
     const icon = dom("span", "harness-mix-team-avatar", `position:relative;display:grid;place-items:center;width:26px;height:26px;flex:none;border-radius:8px;border:1.5px solid ${color};background:Canvas`);
     icon.dataset.status = member.display_status ?? "";
     const dot = dom("span", "harness-mix-team-status-dot", `position:absolute;right:-3px;bottom:-3px;width:8px;height:8px;box-sizing:border-box;border-radius:50%;background:${stateColor(member.display_status)};border:2px solid Canvas`);
@@ -1141,6 +1132,7 @@ export function installTeamCards(options: TeamCardOptions = {}) {
 
   let disposed = false;
   let workbench: HTMLElement | null = null;
+  let selectMemberRef: ((memberId: string | null) => void) | null = null;
   let refreshTimer: ReturnType<typeof setInterval> | null = null;
   let playTimer: ReturnType<typeof setInterval> | null = null;
   let activeTimer: ReturnType<typeof setInterval> | null = null;
@@ -1162,6 +1154,7 @@ export function installTeamCards(options: TeamCardOptions = {}) {
   const closeWorkbench = () => {
     workbench?.remove();
     workbench = null;
+    selectMemberRef = null;
     if (refreshTimer) clearInterval(refreshTimer);
     refreshTimer = null;
     if (playTimer) clearInterval(playTimer);
@@ -1170,9 +1163,10 @@ export function installTeamCards(options: TeamCardOptions = {}) {
     elapsedTimer = null;
   };
 
-  const openWorkbench = (seed: TeamCardPayload) => {
+  const openWorkbench = (seed: TeamCardPayload, selectMemberId?: string) => {
     if (workbench?.dataset.teamId === seed.team_id) {
-      closeWorkbench();
+      // 已展开：只切换选中的成员抽屉（无 memberId 时收起抽屉），不整体收起看板。
+      selectMemberRef?.(selectMemberId ?? null);
       return;
     }
     closeWorkbench();
@@ -1186,7 +1180,7 @@ export function installTeamCards(options: TeamCardOptions = {}) {
     let snapshots: TeamHistoryEntry[] = [];
     let index = -1;
     let feedFilter = "all";
-    let selectedMemberId: string | null = null;
+    let selectedMemberId: string | null = selectMemberId ?? null;
 
     const header = dom("header", undefined, "display:flex;align-items:center;gap:14px;flex-wrap:wrap;row-gap:8px;min-height:56px;padding:8px 14px;border-bottom:1px solid color-mix(in srgb,currentColor 9%,transparent);background:color-mix(in srgb,currentColor 2%,transparent)");
     const title = dom("div", undefined, "display:grid;gap:1px;min-width:150px;max-width:min(320px,30vw)");
@@ -1320,6 +1314,11 @@ export function installTeamCards(options: TeamCardOptions = {}) {
         render();
       },
     });
+    // 摘要芯片等外部入口在展开后直接选中成员：统一走这条句柄（见 openWorkbench）。
+    selectMemberRef = (memberId: string | null) => {
+      selectedMemberId = memberId;
+      render();
+    };
 
     let renderedSignature = "";
     const render = () => {
@@ -1451,7 +1450,7 @@ export function installTeamCards(options: TeamCardOptions = {}) {
       if ([...candidate.querySelectorAll<HTMLElement>(SCAN_SELECTOR)].some((child) => parseTeamPayload(child.textContent ?? ""))) continue;
       const signature = `${payload.updated_at ?? 0}:${payload.tasks.length}:${payload.messages.length}:${payload.members.map((member) => member.display_status).join(",")}`;
       if (panelSignatures.get(candidate) === signature) continue;
-      const panel = renderSummary(payload, () => openWorkbench(payload), options.openThread, options.userAction);
+      const panel = renderSummary(payload, (memberId) => openWorkbench(payload, memberId), options.userAction);
       if (candidate.tagName === "PRE") {
         if (!candidate.dataset.harnessMixTeamDisplay) candidate.dataset.harnessMixTeamDisplay = candidate.style.display || DISPLAY_SENTINEL;
         candidate.style.display = "none";
@@ -1512,7 +1511,7 @@ export function installTeamCards(options: TeamCardOptions = {}) {
       if (activePanel?.isConnected && activeSignature === signature && activeThreadId === context.threadId) return;
       const reopen = workbench?.dataset.teamId === payload.team_id && workbench.dataset.teamSource === "active-thread";
       removeActivePanel();
-      activePanel = renderSummary(payload, () => openWorkbench(payload), options.openThread, options.userAction);
+      activePanel = renderSummary(payload, (memberId) => openWorkbench(payload, memberId), options.userAction);
       activePanel.classList.add("harness-mix-team-launcher");
       activePanel.dataset.teamSource = "active-thread";
       activePanel.style.cssText += ";margin:8px 16px 0;flex:none;position:relative;z-index:11";

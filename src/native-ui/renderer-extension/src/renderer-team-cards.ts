@@ -1363,6 +1363,20 @@ export function installTeamCards(options: TeamCardOptions = {}) {
           } else insertForm.style.display = "none";
         });
         actions.push(insert);
+        // 解散：行内二段式确认（首点换成「确认解散/×」，再点才发 dissolve）。
+        // 容器用 span——boardActionButton 造的是 <button>，button 不能嵌套 button。
+        // 运行中会被 Host 拒绝，失败文案经 runBoardAction 落在容器 title 上。
+        const dissolveWrap = dom("span", "harness-mix-team-action", "display:inline-flex;gap:4px;align-items:center") as HTMLElement;
+        const disarmDissolve = () => dissolveWrap.replaceChildren(dissolveButton);
+        const go = boardActionButton("确认解散", "删除团队。看板/任务/消息将随备份外不再保留", () => {
+          void runBoardAction(options.userAction!, dissolveWrap, { action: "dissolve", threadId: visible.lead_thread_id!, teamId: visible.team_id });
+        }, "#d14343");
+        const cancelDissolve = boardActionButton("×", "取消解散", disarmDissolve, "#8a8f98");
+        const dissolveButton = boardActionButton("解散团队", "删除团队及其任务图/看板/消息；会先自动备份到 teams-dissolved.json，不可逆", () => {
+          dissolveWrap.replaceChildren(go, cancelDissolve);
+        }, "#d14343");
+        dissolveWrap.replaceChildren(dissolveButton);
+        actions.push(dissolveWrap);
       }
       headerActions.replaceChildren(...actions);
       const completion = completionOf(visible);

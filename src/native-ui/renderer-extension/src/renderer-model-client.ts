@@ -125,6 +125,7 @@ export const THREAD_TEAM_TASK_CANCEL_METHOD = "harnessmix/thread/team/task/cance
 export const THREAD_TEAM_TASK_REASSIGN_METHOD = "harnessmix/thread/team/task/reassign";
 export const THREAD_TEAM_TASK_INSERT_METHOD = "harnessmix/thread/team/task/insert";
 export const THREAD_TEAM_INTERRUPT_METHOD = "harnessmix/thread/team/interrupt";
+export const THREAD_TEAM_DISSOLVE_METHOD = "harnessmix/thread/team/dissolve";
 export const THREAD_TEAM_MESSAGE_SEND_METHOD = "harnessmix/thread/team/message/send";
 export const THREAD_TEAM_MESSAGE_ACK_METHOD = "harnessmix/thread/team/message/ack";
 export const THREAD_COLLABORATION_CONTINUE_METHOD = "harnessmix/thread/collaboration/continue";
@@ -136,6 +137,7 @@ export type CollaborationUserActionInput =
   | { action: "task/reassign"; threadId: string; teamId: string; taskId: string; memberId: string; note?: string }
   | { action: "task/insert"; threadId: string; teamId: string; title: string; description: string; memberId: string; dependsOn: string[] }
   | { action: "interrupt"; threadId: string; teamId: string }
+  | { action: "dissolve"; threadId: string; teamId: string }
   | { action: "message/send"; threadId: string; teamId: string; to?: string; message: string; kind?: string }
   | { action: "message/ack"; threadId: string; teamId: string; memberId?: string }
   | { action: "continue"; threadId: string; teamId?: string; taskId?: string };
@@ -161,6 +163,7 @@ const COLLABORATION_ACTION_METHODS: Readonly<Record<CollaborationUserActionInput
   "task/reassign": THREAD_TEAM_TASK_REASSIGN_METHOD,
   "task/insert": THREAD_TEAM_TASK_INSERT_METHOD,
   interrupt: THREAD_TEAM_INTERRUPT_METHOD,
+  dissolve: THREAD_TEAM_DISSOLVE_METHOD,
   "message/send": THREAD_TEAM_MESSAGE_SEND_METHOD,
   "message/ack": THREAD_TEAM_MESSAGE_ACK_METHOD,
   continue: THREAD_COLLABORATION_CONTINUE_METHOD,

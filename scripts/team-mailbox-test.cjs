@@ -110,6 +110,52 @@ async function main() {
     assert.ok(teamAfter.tasks.some(task => task.title === 't2-fresh'), 'B 侧保存保留对账任务');
     assert.equal(teamAfter.tasks.find(task => task.title === 't2-fresh').status, 'completed', 'B 的变更真实落盘');
   } finally { await rtB.close(); await rtA2.close(); }
+
+  // 6) 解散团队：空闲态硬删 + 自动备份；运行中/非 lead 拒绝。
+  const rt3 = new HostRuntime({ dataDirectory: path.join(root, 'data') });
+  try {
+    rt3.threads = await rt3.store.load();
+    rt3.adapters.set('lead', lead); rt3.status.lead = { available: true };
+    rt3.adapters.set('worker', worker); rt3.status.worker = { available: true };
+    await rt3.collaboration.initialize();
+    const parent3 = rt3.threads.find(t => t.id === parent.id);
+    const team3 = rt3.collaboration.teams.get(team.id);
+    const child3 = rt3.threads.find(t => t.id === child.id);
+    assert.ok(parent3 && team3 && child3, '前置：rt3 持有 lead/团队/成员子线程');
+    // 6a) 非 lead 线程（成员子会话）解散被拒
+    await assert.rejects(
+      () => rt3.collaboration.userAction(child3.id, 'dissolve', { teamId: team.id }),
+      /团队操作仅限主导者线程/,
+      '非 lead 线程解散被拒');
+    // 6b) 有 in_progress 任务时解散被拒
+    await rt3.collaboration.teamCall(parent3.id, 'assign_team_task', { team_id: team.id, title: 't3-busy', description: 'd3', assignee: bee.id });
+    const busyTask = team3.tasks.find(task => task.title === 't3-busy');
+    await rt3.collaboration.teamCall(parent3.id, 'update_team_task', { team_id: team.id, task_id: busyTask.id, status: 'in_progress' });
+    await assert.rejects(
+      () => rt3.collaboration.userAction(parent3.id, 'dissolve', { teamId: team.id }),
+      /中断团队/,
+      '运行中解散被拒');
+    await rt3.collaboration.teamCall(parent3.id, 'update_team_task', { team_id: team.id, task_id: busyTask.id, status: 'completed' });
+    // 6c) 空闲态解散成功：条目消失 + 备份落盘 + inspect 返回空态
+    const dissolved = await rt3.collaboration.userAction(parent3.id, 'dissolve', { teamId: team.id });
+    assert.equal(dissolved.dissolved, true, '解散返回 dissolved:true');
+    assert.equal(rt3.collaboration.teams.has(team.id), false, '内存 Map 中条目已删');
+    const teamFile3 = path.join(root, 'data', 'collaboration', 'teams.json');
+    const persisted3 = JSON.parse(await fs.readFile(teamFile3, 'utf8'));
+    assert.equal((Array.isArray(persisted3) ? persisted3 : []).filter(t => t.id === team.id).length, 0, 'teams.json 条目已删');
+    const archive = JSON.parse(await fs.readFile(path.join(root, 'data', 'collaboration', 'teams-dissolved.json'), 'utf8'));
+    const archived = archive.dissolved.find(entry => entry.team.id === team.id);
+    assert.ok(archived, '备份文件含被解散团队');
+    assert.equal(archived.team.tasks.length, team3.tasks.length, '备份保留全部任务');
+    assert.ok(archived.team.messages.length >= 2, '备份保留消息历史');
+    const inspect3 = await rt3.collaboration.inspectTeam(parent3.id);
+    assert.equal(inspect3.team, null, '解散后 inspect 返回空态');
+    // 6d) 重复解散：teamFor 已找不到 → 拒绝
+    await assert.rejects(
+      () => rt3.collaboration.userAction(parent3.id, 'dissolve', { teamId: team.id }),
+      /Unknown team|不是团队参与者|主导者/,
+      '重复解散被拒');
+  } finally { await rt3.close(); }
   console.log('team-mailbox-test: all assertions passed');
 }
 

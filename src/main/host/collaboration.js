@@ -626,6 +626,20 @@ ${instruction}`;
     return team;
   }
 
+  // 解散团队前把完整条目追加进 teams-dissolved.json——这是解散数据的唯一恢复
+  // 来源（看板/任务图/消息历史都只活在这个条目里）。tmp+rename 原子替换，
+  // 与线程存储的 writeAtomic 同款。
+  async #archiveDissolvedTeam(team) {
+    const archivePath = path.join(this.teamStore.directory, 'teams-dissolved.json');
+    let archive = { schemaVersion: 1, dissolved: [] };
+    try { archive = JSON.parse(await fs.promises.readFile(archivePath, 'utf8')); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    if (!Array.isArray(archive.dissolved)) archive.dissolved = [];
+    archive.dissolved.push({ dissolvedAt: Date.now(), team });
+    const tmp = `${archivePath}.${Date.now()}.tmp`;
+    await fs.promises.writeFile(tmp, JSON.stringify(archive, null, 2));
+    await fs.promises.rename(tmp, archivePath);
+  }
+
   refreshTeamStatus(team) {
     team.status = team.tasks.length && team.tasks.every(task => task.status === 'completed') ? 'completed'
       : team.tasks.some(task => task.status === 'interrupted') && !team.tasks.some(task => task.status === 'in_progress') ? 'interrupted' : 'active';
@@ -1148,6 +1162,22 @@ ${instruction}`;
       // journal 保留，「继续协作」按 seq 重放
       if (team.driver?.status === 'running') team.driver.stop = true;
       return this.teamView(team);
+    }
+    if (action === 'dissolve') {
+      // 解散 = 从 teams.json 硬删条目（自动备份进 teams-dissolved.json）。
+      // 只认空闲态：有运行中的会话/任务/编排一律先「中断团队」——interrupt 的
+      // 级联（cancelOwner/collectHandoff）是异步链，边删边停会留下半结算状态。
+      const busy = rt.execution.isRunning(threadId)
+        || team.tasks.some(task => task.status === 'in_progress')
+        || team.driver?.status === 'running'
+        || [...this.jobs.values()].some(job => job.teamId === team.id && job.status === 'running');
+      if (busy) throw new Error('团队仍有运行中的会话/任务，请先「中断团队」再解散');
+      await this.#archiveDissolvedTeam(team);
+      this.teams.delete(team.id);
+      await this.saveTeams();
+      // 不 publishTeam：条目已不在 Map；渲染层下一轮 1.5s 轮询 inspectTeam
+      // 返回 {team:null}，卡片自然消失
+      return { dissolved: true, teamId: team.id };
     }
     if (action === 'task/insert') {
       const input = validators.get('assign_team_task').parse({ team_id: team.id, title: args.title, description: args.description, assignee: args.memberId, depends_on: args.dependsOn ?? [] });

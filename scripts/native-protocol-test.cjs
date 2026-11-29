@@ -488,6 +488,14 @@ async function main() {
     const attachments = await bridge.request('thread/attachment/list', { threadId: qThreadId, cursor: null, limit: 100 });
     assert.deepEqual(attachments, { data: [], nextCursor: null });
 
+    // Desktop 26.1120 的提交准备固定调用 thread/goal/get（resume → read → goal/get
+    // → attachment/list）：Harness 线程无 goal，返回空态。拒绝的错误进渲染层
+    // registerReplayAdmission 的 using 块后叠加 dispose 错误，变成吞掉真实原因的
+    // 「_SuppressedError is not defined」提交失败。
+    assert.deepEqual(await bridge.request('thread/goal/get', { threadId: qThreadId }), { goal: null });
+    assert.deepEqual(await bridge.request('thread/goal/set', { threadId: qThreadId, objective: 'x', status: 'active' }), { goal: null });
+    assert.deepEqual(await bridge.request('thread/goal/clear', { threadId: qThreadId }), { cleared: false });
+
     // 输入准备或原生启动失败时不得丢失排队项，仍可编辑后重试。
     await bridge.request('thread/queue/update', {
       threadId: qThreadId,

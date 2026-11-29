@@ -1406,9 +1406,15 @@ class HostRuntime {
   async refreshUsage(threadId) {
     const thread = this.#requireThread(threadId);
     if (typeof this.#requireAdapter(thread.harnessId).getContextUsage !== 'function') return thread.coreUsage ?? {};
-    const session = await this.#ensureOpen(thread);
-    if (!session) throw new Error(thread.error ?? '无法连接原生会话');
-    await this.#refreshContextUsage(thread, true);
+    // 用量刷新是渲染层轮询入口，不得反向改变连接状态：懒恢复若失败（实测回合
+    // 运行中原生写者锁被回合自身持有，resume 撞 "already has an active writer"
+    // 并把运行中的线程标成 error），把恢复失败抛回轮询方会引发错误级联。
+    // 刷新失败一律回退缓存用量，恢复留给真正的发送路径。
+    try {
+      const session = await this.#ensureOpen(thread);
+      if (!session) return thread.coreUsage ?? {};
+      await this.#refreshContextUsage(thread, true);
+    } catch { /* keep cached usage */ }
     return thread.coreUsage ?? {};
   }
 

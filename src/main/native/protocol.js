@@ -28,6 +28,17 @@ const { projectIdForThread, projectIdsForThread } = require('./codex-projects');
 const { workerSessionOptions } = require('../host/collaboration');
 
 const REPO_ROOT = path.resolve(__dirname, '../../..');
+
+// 桥接请求追踪：thread*/turn*/harnessmix/thread* 的每次调用与失败原因落
+// <dataDir>/bridge-trace.jsonl。只 appendFile、吞一切错误（追踪永不破坏桥接），
+// 绝不写 stderr——非 sidecar 腿上 manager 把任何 stderr 输出当作连接失败。
+function traceBridgeEvent(entry) {
+  try {
+    const dir = nativeEnvironment().HARNESSMIX_DATA_DIR;
+    if (!dir) return;
+    fs.appendFile(path.join(dir, 'bridge-trace.jsonl'), JSON.stringify({ ts: Date.now(), ...entry }) + '\n', () => {});
+  } catch { /* tracing must never break the bridge */ }
+}
 const PACKAGE_JSON_PATH = path.join(REPO_ROOT, 'package.json');
 
 const ALIASES = { workbuddy: 'codebuddy', 'claude-code': 'claude', 'deepseek-harness': 'dsh', 'codex-harness': 'codex' };
@@ -533,7 +544,25 @@ class NativeProtocol {
     }
     return raw;
   }
+  // 请求级桥接追踪（诊断 26.1120 提交路径上被 tslib _SuppressedError 吞掉的体错误）。
+  // 只落文件：非 sidecar 腿禁止 stderr 输出（manager 视任何输出为连接失败）。
+  // 刻意走模块级函数 + 原型派发：integrations-test 以 { runtime } 假 this 直调
+  // prototype.request，包装层不得依赖实例形态。
   async request(method, params = {}) {
+    const t0 = Date.now();
+    // 成功只记回合生命周期（turn/*、thread/queue/*）：ownership/team/usage 等
+    // 秒级轮询会把追踪刷爆；失败一律全记（诊断提交路径的关键信号）。
+    const lifecycle = method.startsWith('turn/') || method.startsWith('thread/queue/');
+    try {
+      const result = await NativeProtocol.prototype.requestTraced.call(this, method, params);
+      if (lifecycle) traceBridgeEvent({ kind: 'bridge', method, ms: Date.now() - t0, ok: true, threadId: params?.threadId });
+      return result;
+    } catch (error) {
+      traceBridgeEvent({ kind: 'bridge', method, ms: Date.now() - t0, ok: false, threadId: params?.threadId, error: String(error?.message || error).slice(0, 300) });
+      throw error;
+    }
+  }
+  async requestTraced(method, params = {}) {
     if (method === 'harnessmix/integrations/catalog') return this.runtime.integrations.catalog();
     if (method === 'harnessmix/integrations/list') return this.runtime.integrations.list(params);
     if (method === 'harnessmix/integrations/mcp/save') return this.runtime.integrations.save(params);
@@ -1113,6 +1142,16 @@ class NativeProtocol {
     // Harness 线程没有云端附件，返回空页；拒绝会变成主进程的无限重试循环
     // （managed-worktree-archive-queue 每 30s 重试一次）加线程视图的持续 -32603。
     if (method === 'thread/attachment/list') return { data: [], nextCursor: null };
+    // Desktop 26.1120 引入线程目标（threadGoal）：提交准备固定走 resume → read →
+    // thread/goal/get → attachment/list。官方 main 进程对 get 失败只是降级告警，
+    // 但渲染层 admission 路径不降级——拒绝的错误进 registerReplayAdmission 的
+    // using 块，体错误 + dispose 错误叠加触发 _SuppressedError（26.1120 bundle
+    // 里 17 处引用 0 处定义），用户看到的就是「提交消息时出错 _SuppressedError
+    // is not defined」，真实错误被吞。Harness 线程无 goal：get 返回空态，set/clear
+    // 按官方响应形状（{goal}/{cleared}）做良性 no-op。
+    if (method === 'thread/goal/get') return { goal: null };
+    if (method === 'thread/goal/set') return { goal: null };
+    if (method === 'thread/goal/clear') return { cleared: false };
     if (method === 'harnessmix/thread/usage/inspect') {
       const usage = params.refresh === 'exact' ? await this.runtime.refreshUsage(thread.id) : this.runtime.core.getThread(thread.id)?.usage;
       const adapter = this.runtime.adapters.get(thread.harnessId);

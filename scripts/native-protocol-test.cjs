@@ -134,7 +134,10 @@ async function main() {
       close() {},
     };
     const isolated = await bridge.request('thread/start', { cwd: root, model: 'gpt-test', __harnessmixAccountId: 'account-work' });
-    assert.equal(decodeRoute(isolated.thread.model).harnessId, 'codex-harness', 'An isolated Codex Account becomes an owned Codex adapter Thread');
+    // 159d3d5 起投影真实 provider+裸模型 id；所有权信号由 cliVersion 承载。
+    assert.equal(isolated.thread.modelProvider, 'openai', 'An isolated Codex Account becomes an owned Codex adapter Thread');
+    assert.equal(isolated.thread.model, 'gpt-test');
+    assert.equal(isolated.thread.cliVersion, 'harnessmix', 'Ownership stays detectable via cliVersion');
     assert.equal(openedCodexThread.options.accountId, 'account-work');
     assert.equal(openedCodexThread.options.codexHome, path.join(root, 'isolated-codex-home'));
     const projectHome = path.join(root, 'desktop-project-state');
@@ -479,6 +482,11 @@ async function main() {
     qList = await bridge.request('thread/queue/list', { threadId: qThreadId });
     assert.equal(qList.data.length, 1);
     assert.equal(qList.data[0].id, q1.queuedSubmission.id);
+
+    // Desktop 26.1120 的线程视图与归档-工作树流程会分页拉取会话附件：
+    // Harness 线程固定空页（拒绝会导致主进程无限重试 + 视图持续 -32603）。
+    const attachments = await bridge.request('thread/attachment/list', { threadId: qThreadId, cursor: null, limit: 100 });
+    assert.deepEqual(attachments, { data: [], nextCursor: null });
 
     // 输入准备或原生启动失败时不得丢失排队项，仍可编辑后重试。
     await bridge.request('thread/queue/update', {

@@ -1108,6 +1108,11 @@ class NativeProtocol {
       return { thread: projected };
     }
     if (method === 'thread/loaded/list') return { data: [...this.runtime.sessions.keys()] };
+    // Desktop 26.1120 的线程视图与归档-工作树流程会分页拉取会话附件
+    // （sendAppServerRequest("thread/attachment/list")，期望 {data, nextCursor}）。
+    // Harness 线程没有云端附件，返回空页；拒绝会变成主进程的无限重试循环
+    // （managed-worktree-archive-queue 每 30s 重试一次）加线程视图的持续 -32603。
+    if (method === 'thread/attachment/list') return { data: [], nextCursor: null };
     if (method === 'harnessmix/thread/usage/inspect') {
       const usage = params.refresh === 'exact' ? await this.runtime.refreshUsage(thread.id) : this.runtime.core.getThread(thread.id)?.usage;
       const adapter = this.runtime.adapters.get(thread.harnessId);

@@ -154,8 +154,11 @@ async function until(fn) {
     assert.equal(lazy.core.getThread(lazy.threads[0].id), null, 'unopened transcript is absent from Core memory');
     // 重启恢复的桩线程必须能登记 CLI 发现注册表（成员回信依赖；cd052d8 回归）：
     // initialize 的补登循环对 _storageStub 摘要直接登记，此处单测该机制。
-    await lazy.collaboration.noteThread(lazy.threads[0]);
+    // 注册表目录按数据目录父级共享（%TEMP%/collab-registry），先清掉本机其他
+    // 测试运行留下的实例文件，断言才与运行次数无关。
     const registryDir = path.join(path.resolve(directory), '..', 'collab-registry');
+    await fs.rm(registryDir, { recursive: true, force: true });
+    await lazy.collaboration.noteThread(lazy.threads[0]);
     const instanceFiles = (await fs.readdir(registryDir).catch(() => [])).filter(name => name.startsWith('instance-') && name.endsWith('.json'));
     const withEntries = [];
     for (const name of instanceFiles) {
@@ -169,6 +172,32 @@ async function until(fn) {
     assert.equal(hydrated._storageStub, undefined);
     assert.equal(lazy.core.getTurn(first).status, 'completed', 'opening one task restores only its Core checkpoint');
     await lazy.close();
+    // sidecar 控制平面绝不 lazy-open 原生会话（写者锁竞争回归，a017d32 后续修复）：
+    // sidecar 腿的 usage 刷新/模型选择若 open 会话，会用自己 spawn 的 adapter
+    // app-server 抢走 codex thread-writer-locks，main 腿提交从此全灭。
+    // 生产 sidecar 的线程形态=冷启动 stub（loadIndex），照此构造。
+    const sidecar = new HostRuntime({ dataDirectory: directory, sidecar: true });
+    try {
+      sidecar.threads = await sidecar.store.loadIndex();
+      let opened = 0, contextUsageCalls = 0;
+      const sidecarAdapter = {
+        manifest: { id: 'test-harness', name: 'Test', capabilities: {} },
+        async open() { opened++; return {}; },
+        getContextUsage() { contextUsageCalls++; return {}; },
+        async setModel() { opened++; return null; },
+        async close() {},
+      };
+      sidecar.adapters.set(sidecarAdapter.manifest.id, sidecarAdapter);
+      sidecar.status[sidecarAdapter.manifest.id] = { available: true };
+      assert.equal(sidecar.threads[0]._storageStub, true, 'sidecar cold start holds stub threads');
+      const cached = await sidecar.refreshUsage(sidecar.threads[0].id);
+      assert.deepEqual(cached, sidecar.threads[0].coreUsage ?? {}, 'sidecar refreshUsage returns cached usage');
+      assert.equal(opened, 0, 'sidecar refreshUsage must not open a native session');
+      await sidecar.setModel(sidecar.threads[0].id, 'model-x');
+      assert.equal(opened, 0, 'sidecar setModel must not open a native session');
+      assert.equal(sidecar.threads[0].model, 'model-x', 'sidecar setModel persists the choice');
+      assert.equal(contextUsageCalls, 0, 'native usage was never consulted');
+    } finally { await sidecar.close(); }
     console.log('core-runtime: independent turns, waiting/responses, failure, cancel races, persistence passed');
   } finally { await rt.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

@@ -46,6 +46,10 @@ async function runNativeHost() {
   const stuckTurnMs = envPositiveMs('HARNESS_MIX_STUCK_TURN_MS');
   const runtime = new HostRuntime({
     dataDirectory: directory,
+    // sidecar 腿是控制平面：标记进 runtime，禁止它 lazy-open 原生会话（否则
+    // 会用自己 spawn 的 adapter app-server 抢走原生线程写者锁，main 腿的
+    // composer 提交从此撞 "already has an active writer"）。
+    sidecar,
     ...(delegationTimeoutMs ? { delegationTimeoutMs } : {}),
     ...(stuckTurnMs ? { stuckTurnMs } : {}),
   });

@@ -29,7 +29,8 @@ const { createWorkspace, inspectWorkspace, reviewWorkspace, applyWorkspace, remo
  */
 class HostRuntime {
   constructor({ dataDirectory, observer = null, stuckTurnMs = 15 * 60 * 1000, stuckSweepMs = 60 * 1000,
-    delegationTimeoutMs = 30 * 60 * 1000 }) {
+    delegationTimeoutMs = 30 * 60 * 1000, sidecar = false }) {
+    this.sidecar = sidecar;
     this.store = new ThreadStore(dataDirectory);
     this.threads = [];
     this.sessions = new Map(); // threadId -> { adapter, ...session }
@@ -633,6 +634,8 @@ class HostRuntime {
     const thread = this.#requireThread(threadId);
     const adapter = this.#requireAdapter(thread.harnessId);
     if (!this.getCapabilities(thread.harnessId).model.selection) throw new Error(`${adapter.manifest.name} 暂不支持在桌面层选择模型`);
+    // sidecar 控制平面不开原生会话（写者锁竞争，见 refreshUsage 注释）：目录用缓存
+    if (this.sidecar) return thread.models ?? [];
     const session = await this.#ensureOpen(thread);
     if (typeof adapter.listModelsFor === "function") {
       const models = await adapter.listModelsFor(session);
@@ -645,6 +648,16 @@ class HostRuntime {
 
   async setModel(threadId, model) {
     const thread = this.#requireThread(threadId);
+    // sidecar 控制平面：只落账不开原生会话（模型写进线程选项，main 腿下次
+    // 会话 open 经 threadOptions 生效；热应用让给持有会话的 main 腿）
+    if (this.sidecar) {
+      thread.model = model;
+      thread.options ??= {};
+      thread.options.model = model;
+      await this.#save();
+      this.#broadcast();
+      return thread.model;
+    }
     const session = await this.#ensureOpen(thread);
     const applied = await session.adapter.setModel(session, model);
     thread.model = applied ?? model;
@@ -662,6 +675,13 @@ class HostRuntime {
     const thread = this.#requireThread(threadId);
     const adapter = this.#requireAdapter(thread.harnessId);
     if (!this.getCapabilities(thread.harnessId).model.thinkingLevel) throw new Error(`${adapter.manifest.name} 不支持思考档位`);
+    if (this.sidecar) {
+      thread.options ??= {};
+      thread.options.thinking = level;
+      await this.#save();
+      this.#broadcast();
+      return thread.options.thinking;
+    }
     const session = await this.#ensureOpen(thread);
     await session.adapter.setThinkingLevel(session, level);
     thread.options ??= {};
@@ -1406,6 +1426,13 @@ class HostRuntime {
   async refreshUsage(threadId) {
     const thread = this.#requireThread(threadId);
     if (typeof this.#requireAdapter(thread.harnessId).getContextUsage !== 'function') return thread.coreUsage ?? {};
+    // sidecar 是控制平面：绝不打开原生会话。渲染层把 usage 轮询全部路由到
+    // sidecar，若 sidecar 为刷新用量而 lazy-open 会话，就会用自己 spawn 的
+    // adapter app-server 抢走原生线程的写者锁（codex thread-writer-locks 是
+    // 跨进程互斥），main 腿上真正的 composer 提交从此永远撞
+    // "already has an active writer"——两个 Host runtime 谁先开谁赢，后到者
+    // 全灭。sidecar 只回缓存用量，会话留给 main 腿的发送路径。
+    if (this.sidecar) return thread.coreUsage ?? {};
     // 用量刷新是渲染层轮询入口，不得反向改变连接状态：懒恢复若失败（实测回合
     // 运行中原生写者锁被回合自身持有，resume 撞 "already has an active writer"
     // 并把运行中的线程标成 error），把恢复失败抛回轮询方会引发错误级联。

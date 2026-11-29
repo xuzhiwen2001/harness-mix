@@ -134,9 +134,11 @@ class HostRuntime {
     }
     // 重启恢复的线程补登 CLI 发现注册表：注册表实例按 host 进程生命周期走，
     // 旧实例（可能已死）的条目不会迁移；不补登的话成员经 CLI 回信/查询会撞
-    // 上失效的 url+key（team message 报 auth 失败）。noteThread 内部吞错。
+    // 上失效的 url+key（team message 报 auth 失败）。loadIndex 恢复的线程全是
+    // _storageStub 懒加载桩，但摘要已含注册所需的 id/cwd/title/harnessId/
+    // parentThreadId，可直接登记。noteThread 内部吞错。
     for (const thread of this.threads) {
-      if (!thread._storageStub && !thread.ephemeral) this.collaboration.noteThread(thread);
+      if (!thread.ephemeral) this.collaboration.noteThread(thread);
     }
     await this.#save();
   }

@@ -152,6 +152,19 @@ async function until(fn) {
     lazy.threads = await lazy.store.loadIndex();
     assert.equal(lazy.threads[0]._storageStub, true, 'cold start reads only the thread index');
     assert.equal(lazy.core.getThread(lazy.threads[0].id), null, 'unopened transcript is absent from Core memory');
+    // 重启恢复的桩线程必须能登记 CLI 发现注册表（成员回信依赖；cd052d8 回归）：
+    // initialize 的补登循环对 _storageStub 摘要直接登记，此处单测该机制。
+    await lazy.collaboration.noteThread(lazy.threads[0]);
+    const registryDir = path.join(path.resolve(directory), '..', 'collab-registry');
+    const instanceFiles = (await fs.readdir(registryDir).catch(() => [])).filter(name => name.startsWith('instance-') && name.endsWith('.json'));
+    const withEntries = [];
+    for (const name of instanceFiles) {
+      const parsed = JSON.parse(await fs.readFile(path.join(registryDir, name), 'utf8'));
+      if (Object.keys(parsed.cwds ?? {}).length) withEntries.push(parsed);
+    }
+    assert.equal(withEntries.length, 1, 'noteThread registers the restored stub thread into the CLI discovery registry');
+    const entries = Object.values(Object.values(withEntries[0].cwds)[0]);
+    assert.ok(entries.some(entry => entry.key && entry.harnessId && entry.title), 'registry entry carries key, harnessId and title');
     const hydrated = lazy.getThread(lazy.threads[0].id);
     assert.equal(hydrated._storageStub, undefined);
     assert.equal(lazy.core.getTurn(first).status, 'completed', 'opening one task restores only its Core checkpoint');

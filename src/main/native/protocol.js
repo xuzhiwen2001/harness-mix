@@ -550,9 +550,11 @@ class NativeProtocol {
   // prototype.request，包装层不得依赖实例形态。
   async request(method, params = {}) {
     const t0 = Date.now();
-    // 成功只记回合生命周期（turn/*、thread/queue/*）：ownership/team/usage 等
-    // 秒级轮询会把追踪刷爆；失败一律全记（诊断提交路径的关键信号）。
-    const lifecycle = method.startsWith('turn/') || method.startsWith('thread/queue/');
+    // 成功只记回合生命周期（turn/*、thread/queue/*）与 thread/delete：
+    // ownership/team/usage 等秒级轮询会把追踪刷爆；失败一律全记（诊断提交
+    // 路径的关键信号）。thread/delete 成功必须留痕——2026-11-29 的批量删除
+    // 事故正是因为成功不落 trace 而无法直接取证。
+    const lifecycle = method.startsWith('turn/') || method.startsWith('thread/queue/') || method === 'thread/delete';
     try {
       const result = await NativeProtocol.prototype.requestTraced.call(this, method, params);
       if (lifecycle) traceBridgeEvent({ kind: 'bridge', method, ms: Date.now() - t0, ok: true, threadId: params?.threadId });
@@ -1140,7 +1142,13 @@ class NativeProtocol {
     // thread/delete {threadId}，随后 manager 依赖 thread/deleted {threadId}
     // 通知（handleThreadDeletion）清会话缓存与侧栏条目。removeThread 负责
     // 关会话、清工作树、注册表 forget 与记录删除。
+    // 护栏：团队参与者线程（lead owner / member childId）不许从 UI 删除——
+    // manager 启动期会把这类线程当孤儿批量清理（2026-11-29 曾一秒删光全部
+    // Host 记录），必须在此挡住；普通 dev 探针线程的删除不受影响。
     if (method === 'thread/delete') {
+      if (this.runtime.collaboration.isTeamParticipantThread(thread.id)) {
+        throw new Error('该线程是 Agent Team 的 lead/成员会话，禁止从界面删除；请先解散团队或解绑成员');
+      }
       await this.runtime.removeThread(thread.id);
       this.emit({ method: 'thread/deleted', params: { threadId: thread.id } });
       return {};

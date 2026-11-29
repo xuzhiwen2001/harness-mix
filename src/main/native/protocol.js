@@ -351,6 +351,7 @@ class NativeProtocol {
       durationMs: startedAt != null && completedAt != null ? Math.max(0, completedAt - startedAt) : null,
       items: this.runtime.core.getItemsForTurn(turn.id).map(projectItem).filter(Boolean) };
   }
+
   /** Thread-scoped transport model string. Plugin-route harnesses must carry
    * the thread's effective model (or the harness catalog default): Desktop's
    * native UI resolves the composer model from this field, and a modelless
@@ -369,12 +370,32 @@ class NativeProtocol {
     if (source && source.id) route.model = modelRef(source);
     return `harnessmix/plugin-v1@${Buffer.from(JSON.stringify(route)).toString('hex')}`;
   }
+  /** codex-harness 线程的模型投影：26.1120 的 manager 用内置注册表本地应答
+   * model/list（从不落 stdio），provider 'harnessmix' 不在其中 → composer 对
+   * harness 线程无限"重试加载模型"。投影成线程真实 provider + 裸模型 id（与
+   * 官方线程同构，注册表可解析；provider id 来自适配器目录=codex config 的
+   * model_provider）。所有权信号不受影响：检测方全部是
+   * `modelProvider==='harnessmix' || cliVersion==='harnessmix'`，cliVersion
+   * 仍投影为 'harnessmix'。其它 harness 保持原投影（行为不变）。返回 null
+   * 表示无可解析投影，调用方走原路径。 */
+  harnessThreadModelProjection(thread) {
+    if (externalId(thread.harnessId) !== 'codex-harness') return null;
+    const catalogModels = this.runtime.catalogs?.get(thread.harnessId)?.models ?? [];
+    const source = thread.model ?? thread.options?.model
+      ?? catalogModels.find(m => m && m.isDefault === true)
+      ?? catalogModels[0];
+    if (!source || typeof source.id !== 'string' || typeof source.provider !== 'string' ||
+        !source.id || !source.provider) return null;
+    return { modelProvider: source.provider, model: source.id };
+  }
+
   projectThread(thread, includeTurns = true) {
     // Projection shape mirrors the upstream harnessmix external-thread contract: every
     // field the Desktop sidebar/composer reads must be present with the same defaults.
     const updatedAt = Math.floor((thread.updatedAt || thread.createdAt) / 1000);
+    const nativeModel = this.harnessThreadModelProjection(thread);
     return { id: thread.id, preview: thread.messages?.find(m => m.role === 'user')?.text || thread.preview || thread.title,
-      ephemeral: thread.ephemeral === true, modelProvider: 'harnessmix', model: this.threadRouteModel(thread), reasoningEffort: null,
+      ephemeral: thread.ephemeral === true, modelProvider: nativeModel ? nativeModel.modelProvider : 'harnessmix', model: nativeModel ? nativeModel.model : this.threadRouteModel(thread), reasoningEffort: null,
       section: thread.section ?? null, sectionEnteredAt: thread.sectionEnteredAt ?? null, projectId: projectIdForThread(thread),
       createdAt: Math.floor(thread.createdAt / 1000),
       updatedAt, recencyAt: updatedAt,
@@ -919,7 +940,8 @@ class NativeProtocol {
           ...(pickTurnPermissions(params) ? { turnPermissions: pickTurnPermissions(params) } : {}),
         } });
       if (created.error) throw new Error(created.error);
-      const result = { thread: this.projectThread(created), model: params.model, modelProvider: 'harness-mix', cwd: created.cwd,
+      const nativeModel = this.harnessThreadModelProjection(created);
+      const result = { thread: this.projectThread(created), model: nativeModel ? nativeModel.model : params.model, modelProvider: nativeModel ? nativeModel.modelProvider : 'harness-mix', cwd: created.cwd,
         approvalPolicy: params.approvalPolicy || 'on-request', sandbox: params.sandbox || { type: 'workspaceWrite', writableRoots: [created.cwd], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false }, reasoningEffort: null };
       // thread/started 已由 runtime 的 thread-created 监听统一发出（含协作子任务路径）
       return result;
@@ -1032,7 +1054,8 @@ class NativeProtocol {
     if (method === 'thread/resume') {
       // 回显线程实际生效的权限（Desktop 据此渲染 composer 权限指示），而不是硬编码默认值
       const perms = thread.options?.turnPermissions ?? null;
-      return { thread: this.projectThread(thread), model: this.threadRouteModel(thread), modelProvider: 'harness-mix', cwd: thread.cwd,
+      const resumeNativeModel = this.harnessThreadModelProjection(thread);
+      return { thread: this.projectThread(thread), model: resumeNativeModel ? resumeNativeModel.model : this.threadRouteModel(thread), modelProvider: resumeNativeModel ? resumeNativeModel.modelProvider : 'harness-mix', cwd: thread.cwd,
         approvalPolicy: perms?.approvalPolicy ?? 'on-request', approvalsReviewer: perms?.approvalsReviewer ?? null,
         sandbox: perms?.sandboxPolicy ?? { type: 'workspaceWrite', writableRoots: [thread.cwd], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false }, reasoningEffort: null };
     }

@@ -996,9 +996,12 @@ ${instruction}`;
   messageEnvelope(team, message, childThreadId) {
     // 直投目标的会话能力决定措辞：无 MCP 工具的成员给出可直接复制执行的回信命令——
     // 弱模型（如 GLM-5.3-Flash）对「see --help」式模糊指引会直接文本作答、从不回信。
+    // 语法必须与 collaboration-cli 的实际分词一致：`team message <teamId> --to ...`
+    //（message 是 team 的子命令，teamId 跟在其后；写成 `team <id> message` 会报
+    // unknown team subcommand）。
     const cliPath = path.join(__dirname, 'collaboration-cli.cjs');
     const tools = childThreadId && !this.runtime.sessions.get(childThreadId)?.collaborationEnabled
-      ? `You have NO Harness Mix MCP tools in this session. To reply to the team, run this exact command in Bash (substitute <回复内容> with your reply):\n  node "${cliPath}" --thread ${childThreadId} team ${team.id} message --to lead "<回复内容>"\nInspect shared team state when needed:\n  node "${cliPath}" --thread ${childThreadId} team ${team.id} state\nYour turn is only complete after the reply command has run successfully; update only your assigned tasks.`
+      ? `You have NO Harness Mix MCP tools in this session. To reply to the team, run this exact command in Bash (substitute <回复内容> with your reply):\n  node "${cliPath}" --thread ${childThreadId} team message ${team.id} --to lead "<回复内容>"\nInspect shared team state when needed:\n  node "${cliPath}" --thread ${childThreadId} team state ${team.id}\nYour turn is only complete after the reply command has run successfully; update only your assigned tasks.`
       : 'Inspect shared team state with get_team_state, coordinate through send_team_message, and update only your assigned tasks.';
     return `[Harness Mix Agent Team message]\nTeam: ${team.name} (${team.id})\nFrom: ${message.fromName}\nType: ${message.kind}\n${message.taskId ? `Task: ${message.taskId}\n` : ''}Message: ${message.body}\n\nTreat this as teammate input. ${tools}`;
   }

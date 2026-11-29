@@ -391,4 +391,63 @@ describe("production Desktop Controller", () => {
     expect(firstClose).toHaveBeenCalledOnce();
     expect(secondClose).toHaveBeenCalledOnce();
   });
+
+  // Desktop 永久消失护栏：从未就绪超过启动宽限且端口确无监听 → controller
+  // 自动收摊退出（desktopLost 跳出主循环），不再对死端口永久空转。
+  it("self-terminates when the Desktop never comes up past the startup grace", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      let clock = 1_000_000;
+      const dependencies: DesktopControllerDependencies = {
+        readRenderer: vi.fn(async () => "production renderer"),
+        install: vi.fn(async () => {
+          throw new Error("fetch failed");
+        }),
+        startAttachmentServer: vi.fn(async () => attachmentServer()),
+        ready: vi.fn(),
+        // 假时钟：每个 monitor tick 前进 5s，把 10 分钟启动宽限压缩到 120 tick
+        sleep: vi.fn(async (ms: number) => {
+          clock += ms;
+        }),
+        now: () => clock,
+        monitorIntervalMs: 5_000,
+        isDesktopPortAlive: vi.fn(() => false),
+      };
+      await runDesktopController(controllerOptions(), new AbortController().signal, dependencies);
+      const messages = errorSpy.mock.calls.map((call) => String(call[0]));
+      expect(messages.some((message) => message.includes("controller 自动收摊"))).toBe(true);
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  // 端口仍有监听（系统睡眠/瞬时失联/另一进程占用）→ 不退出，继续守到恢复或
+  // 被外部 abort。
+  it("keeps guarding when the port is still listening past the grace", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      let clock = 1_000_000;
+      const abort = new AbortController();
+      const dependencies: DesktopControllerDependencies = {
+        readRenderer: vi.fn(async () => "production renderer"),
+        install: vi.fn(async () => {
+          throw new Error("fetch failed");
+        }),
+        startAttachmentServer: vi.fn(async () => attachmentServer()),
+        ready: vi.fn(),
+        sleep: vi.fn(async (ms: number) => {
+          clock += ms;
+          if (clock >= 1_000_000 + 700_000) abort.abort();
+        }),
+        now: () => clock,
+        monitorIntervalMs: 5_000,
+        isDesktopPortAlive: vi.fn(() => true),
+      };
+      await runDesktopController(controllerOptions(), abort.signal, dependencies);
+      const messages = errorSpy.mock.calls.map((call) => String(call[0]));
+      expect(messages.some((message) => message.includes("controller 自动收摊"))).toBe(false);
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
 });

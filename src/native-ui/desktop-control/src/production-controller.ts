@@ -4,6 +4,7 @@
  * Desktop with transient-failure retries, serves the attachment gate and
  * keeps monitoring/recovering the session with bounded exponential backoff.
  */
+import { spawnSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { RENDERER_AGENTS } from "@harnessmix/shared-contracts";
@@ -49,6 +50,9 @@ export interface DesktopControllerDependencies {
   sleep(milliseconds: number): Promise<void>;
   now?(): number;
   monitorIntervalMs: number;
+  // Desktop 永久消失护栏的探针：CDP 端口是否仍有进程监听。查询失败必须
+  // 返回 true（保守不退出）——误杀 controller 的代价大于多守一会儿。
+  isDesktopPortAlive?(port: string): boolean;
 }
 
 const PRODUCTION_INSTALL_TIMEOUT_MS = 90_000;
@@ -59,6 +63,14 @@ const TRANSIENT_INSTALL_ATTEMPTS = 3;
 const TRANSIENT_INSTALL_RETRY_MS = 250;
 const RECOVERY_RETRY_INITIAL_MS = 30_000;
 const RECOVERY_RETRY_MAX_MS = 300_000;
+// Desktop 永久消失护栏：controller 是脱离进程组的守护进程，win32 上 Desktop
+// 退出不会连带杀它（launcher 的 desktop.once("exit") 清理钩子只挂在非 win32
+// spawn 路径上）——曾对着死端口 60s 一轮永久空转（2026-11-29 卡片事故）。
+// 从未就绪超过启动宽限、或就绪过之后持续失联超过失联宽限，且 CDP 端口确无
+// 监听（netstat 复核，排除系统睡眠等瞬时失联），即认定 Desktop 实例已不在
+// （重启必然是新端口），收摊退出。finally 会顺带关掉 sidecar 与附件服务。
+const DESKTOP_STARTUP_GRACE_MS = 600_000;
+const DESKTOP_LOST_GRACE_MS = 180_000;
 const traceStartedAt = Date.now();
 
 function startupTrace(stage: string, detail?: unknown): void {
@@ -98,6 +110,26 @@ const defaultDependencies: DesktopControllerDependencies = {
   },
   sleep: (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)),
   monitorIntervalMs: 500,
+  isDesktopPortAlive: (port) => {
+    try {
+      if (process.platform === "win32") {
+        const { stdout } = spawnSync("netstat", ["-ano"], {
+          encoding: "utf8",
+          timeout: 5_000,
+          windowsHide: true,
+        });
+        // 形如「  TCP    127.0.0.1:7252    0.0.0.0:0    LISTENING    1234」
+        return new RegExp(`[:.]${port}\\s+\\S+\\s+LISTENING`, "i").test(stdout ?? "");
+      }
+      const { stdout } = spawnSync("lsof", ["-iTCP:" + port, "-sTCP:LISTEN"], {
+        encoding: "utf8",
+        timeout: 5_000,
+      });
+      return Boolean((stdout ?? "").trim());
+    } catch {
+      return true;
+    }
+  },
 };
 
 function normalizeRendererCdpEndpoint(value: string): string {
@@ -244,11 +276,18 @@ export async function runDesktopController(
   let session: RendererCdpControlSession | undefined;
   let nextRecoveryAt = 0;
   let recoveryDelayMs = RECOVERY_RETRY_INITIAL_MS;
+  // Desktop 消失护栏的状态：everReady 区分「启动宽限」与「失联宽限」两档，
+  // failingSince 是当前失败 streak 的起点（成功即清零）
+  let everReady = false;
+  let failingSince: number | null = null;
   const scheduleRecoveryFailure = (): void => {
+    failingSince ??= now();
     nextRecoveryAt = now() + recoveryDelayMs;
     recoveryDelayMs = Math.min(recoveryDelayMs * 2, RECOVERY_RETRY_MAX_MS);
   };
   const scheduleRecoverySuccess = (): void => {
+    everReady = true;
+    failingSince = null;
     nextRecoveryAt = 0;
     recoveryDelayMs = RECOVERY_RETRY_INITIAL_MS;
   };
@@ -336,11 +375,30 @@ export async function runDesktopController(
     startupTrace("attachment server ready");
     startupTrace("publishing readiness");
     dependencies.ready({ schemaVersion: 2, state: "compatible", issues: [] });
-    while (!signal.aborted) {
+    // desktopLost：Desktop 永久消失护栏命中后跳出主循环，finally 统一收摊
+    // （附件服务/会话/sidecar），进程自然结束。
+    let desktopLost = false;
+    while (!signal.aborted && !desktopLost) {
       await dependencies.sleep(dependencies.monitorIntervalMs);
-      if (signal.aborted) continue;
+      if (signal.aborted || desktopLost) continue;
       await useSession(async () => {
-        if (!session && now() < nextRecoveryAt) return;
+        if (!session && now() < nextRecoveryAt) {
+          const failingFor = failingSince === null ? 0 : now() - failingSince;
+          const beyondGrace = everReady
+            ? failingFor > DESKTOP_LOST_GRACE_MS
+            : failingFor > DESKTOP_STARTUP_GRACE_MS;
+          if (beyondGrace) {
+            const port = new URL(options.rendererCdpEndpoint).port;
+            if (!dependencies.isDesktopPortAlive?.(port)) {
+              console.error(
+                `[harnessmix] Desktop 已退出（CDP :${port} 无监听），controller 自动收摊；` +
+                  "重开请使用 npm start -- --restart。",
+              );
+              desktopLost = true;
+            }
+          }
+          return;
+        }
         try {
           await recoverSession();
         } catch {

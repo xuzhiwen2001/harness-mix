@@ -85,6 +85,17 @@ function stopDesktopProcesses(installation) {
   powershell(`Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -eq '${target}' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`);
 }
 
+// Desktop 是否仍在运行：按可执行路径精确匹配（与 stopDesktopProcesses 同口径）。
+// 非 win32 或查询失败时保守返回 true——维持「不动」的既有语义。
+function desktopProcessRunning(installation) {
+  if (process.platform !== 'win32') return true;
+  try {
+    const target = String(installation.executable).replace(/'/g, "''");
+    const output = powershell(`Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -eq '${target}' } | Select-Object -First 1 -ExpandProperty ProcessId`);
+    return Boolean(String(output).trim());
+  } catch { return true; }
+}
+
 // Reports a live host instance and reaps leftovers from crashed or force-killed
 // sessions before a new desktop is activated. Only processes that belong to this
 // project (shim binary path or our known entry scripts) are touched.
@@ -161,14 +172,19 @@ async function launch(args = []) {
     }
     return;
   }
+  const installation = await inspect();
   if (!flags.has('--check') && !flags.has('--restart')) {
     const live = readLiveHostInstance(dataDir);
     if (live) {
-      console.log(`[Harness Mix] 已在运行（Host PID ${live.pid}）；不会重启当前 Codex Desktop。需要显式重启时使用 npm start -- --restart。`);
-      return;
+      if (desktopProcessRunning(installation)) {
+        console.log(`[Harness Mix] 已在运行（Host PID ${live.pid}）；不会重启当前 Codex Desktop。需要显式重启时使用 npm start -- --restart。`);
+        return;
+      }
+      // Host 心跳还在但 Desktop 已退出（右键关闭等）：残留 Host 只会挡住普通
+      // 启动——自动清扫并照常拉起新 Desktop，与 --restart 同效。
+      console.log('[Harness Mix] Host 心跳仍在但 Codex Desktop 已退出；清扫残留后重新启动。');
     }
   }
-  const installation = await inspect();
   const compatibility = installation.version === 'unknown'
     ? { state: 'unverified', desktopVersion: 'unknown', evidence: null }
     : evaluateDesktopCompatibility(installation.version);

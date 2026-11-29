@@ -541,9 +541,12 @@ function create() {
         let result;
         if (thread.restore) {
           const resume = (opts) => host.request('thread/resume', { threadId: thread.nativeSessionId, ...opts });
-          // 两层降级都不阻塞会话恢复：①旧版 app-server 可能拒绝 resume 上的权限
+          // 三层降级都不阻塞会话恢复：①旧版 app-server 可能拒绝 resume 上的权限
           // 覆盖字段，剥掉重试；②归档的会话拒绝 resume（用户在 UI 归档双投影
-          // 条目时出现），自动 thread/unarchive 后重试。
+          // 条目时出现），自动 thread/unarchive 后重试；③成员的原生会话已被
+          // 外部删除（用户在官方侧清理归档 twin 等）——仅协作成员降级为全新
+          // 原生会话（看板历史保留在 Host 线程，成员上下文从头开始）；lead 的
+          // 会话缺失保持可见错误，引导用户不要删 lead twin。
           const attempt = async (opts) => {
             try {
               return await resume(opts);
@@ -551,6 +554,10 @@ function create() {
               if (/is archived/i.test(String(error.message))) {
                 await host.request('thread/unarchive', { threadId: thread.nativeSessionId });
                 return resume(opts);
+              }
+              if (thread.parentThreadId && /not found|no such|does not exist|unknown (session|thread)/i.test(String(error.message))) {
+                diagnostic?.(`[${thread.id.slice(0, 8)}] 原生会话 ${thread.nativeSessionId} 已不存在，成员降级为全新原生会话`);
+                return host.request('thread/start', opts);
               }
               const { approvalPolicy, approvalsReviewer, sandbox, ...fallback } = opts;
               if (approvalPolicy === undefined && sandbox === undefined && approvalsReviewer === undefined) throw error;

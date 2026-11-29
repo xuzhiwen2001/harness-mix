@@ -1136,6 +1136,15 @@ class NativeProtocol {
       this.emit({ method: 'thread/unarchived', params: { thread: projected } });
       return { thread: projected };
     }
+    // 归档视图的「删除」对 Harness 线程同样生效：官方契约 = sendRequest
+    // thread/delete {threadId}，随后 manager 依赖 thread/deleted {threadId}
+    // 通知（handleThreadDeletion）清会话缓存与侧栏条目。removeThread 负责
+    // 关会话、清工作树、注册表 forget 与记录删除。
+    if (method === 'thread/delete') {
+      await this.runtime.removeThread(thread.id);
+      this.emit({ method: 'thread/deleted', params: { threadId: thread.id } });
+      return {};
+    }
     if (method === 'thread/loaded/list') return { data: [...this.runtime.sessions.keys()] };
     // Desktop 26.1120 的线程视图与归档-工作树流程会分页拉取会话附件
     // （sendAppServerRequest("thread/attachment/list")，期望 {data, nextCursor}）。
